@@ -71,6 +71,20 @@
 --   nome_informado e a regra chk_fato_tipo_valor o aceita (seção 4f, recriada
 --   a cada execução); business_config.genero_atendido (padrão "todos") e a view
 --   business_config_runtime com a coluna nova; função caso_do_nome.
+--   Atualizado em 02/12/2026 (tarefa 3.18, fase D, migrations de 28/10 a
+--   27/11): quando ela pode ou prefere (fato preferencia_horario na regra
+--   chk_fato_tipo_valor; funções hora_do_texto, ultimo_dia_para_marcar,
+--   corte_dos_fatos, hora_no_expediente, na_faixa, faixa_permite, fmt_faixa e
+--   preferencia_nova; agenda_horarios com faixa de horário e "a partir de");
+--   montagem do prompt pela situação (falou_de_horarios, situacao_da_conversa
+--   e fatos_e_etapa); antecedência sem motivo para a cliente (fmt_motivo com
+--   2 parâmetros — a versão antiga, de 1, é removida — e get_knowledge_base
+--   com a antecedência mínima só para responder quando perguntarem);
+--   conferência da resposta antes do envio (tabela conferencias_resposta, com
+--   a regra chk_conferencia_resultado recriada a cada execução, seção 4g;
+--   funções horarios_no_texto, ferramentas_da_giulia, ferramenta_conhecida,
+--   ferramenta_age, nomes_internos_no_texto e conferir_resposta;
+--   registrar_fatos_resposta usa a horarios_no_texto).
 --
 -- AO MUDAR A ESTRUTURA DA GIULIA
 --   Toda tabela, coluna, índice ou função nova no banco da Vanessa precisa
@@ -99,6 +113,8 @@ END $do$;
 -- 3. Sequências (antes das tabelas, porque os DEFAULT usam nextval) ------------
 
 CREATE SEQUENCE IF NOT EXISTS sales_agent.cobrancas_id_seq AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1;
+
+CREATE SEQUENCE IF NOT EXISTS sales_agent.conferencias_resposta_id_seq AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1;
 
 CREATE SEQUENCE IF NOT EXISTS sales_agent.fatos_conversa_id_seq AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1;
 
@@ -191,6 +207,25 @@ CREATE TABLE IF NOT EXISTS sales_agent.cobrancas (
   criada_em timestamp with time zone DEFAULT now() NOT NULL,
   paga_em timestamp with time zone,
   CONSTRAINT cobrancas_pkey PRIMARY KEY (id)
+);
+
+CREATE TABLE IF NOT EXISTS sales_agent.conferencias_resposta (
+  id bigint DEFAULT nextval('sales_agent.conferencias_resposta_id_seq'::regclass) NOT NULL,
+  telefone text NOT NULL,
+  wamid text,
+  execucao text,
+  tentativa smallint NOT NULL,
+  aprovada boolean NOT NULL,
+  motivos text[] DEFAULT '{}'::text[] NOT NULL,
+  acao text NOT NULL,
+  detalhes jsonb,
+  texto text,
+  criado_em timestamp with time zone DEFAULT now() NOT NULL,
+  CONSTRAINT conferencias_resposta_pkey PRIMARY KEY (id),
+  CONSTRAINT chk_conferencia_tentativa CHECK ((tentativa = ANY (ARRAY[1, 2]))),
+  CONSTRAINT chk_conferencia_motivos CHECK ((motivos <@ ARRAY['nome_interno'::text, 'horario_fora_da_lista'::text, 'lista_nao_oferecida'::text])),
+  CONSTRAINT chk_conferencia_acao CHECK ((acao = ANY (ARRAY['enviar'::text, 'refazer'::text, 'mensagem_padrao'::text]))),
+  CONSTRAINT chk_conferencia_texto CHECK (((NOT aprovada) OR (texto IS NULL)))
 );
 
 CREATE TABLE IF NOT EXISTS sales_agent.fatos_conversa (
@@ -320,7 +355,8 @@ END $do$;
 
 
 -- 4f. Perfil atendido — tarefa 3.18 (21 e 22/10/2026) -----------------------------
--- Regra de tipos e valores dos fatos da conversa, com o fato nome_informado.
+-- Regra de tipos e valores dos fatos da conversa, com o fato nome_informado e,
+-- desde 28/10/2026, o fato preferencia_horario (quando ela pode ou prefere).
 -- A lista de tipos e de valores permitidos fica só aqui: as funções tentam
 -- gravar e descartam o que esta regra recusar. Recriada a cada execução, para
 -- que o arquivo também atualize um banco montado com a versão anterior dele.
@@ -335,6 +371,7 @@ ALTER TABLE sales_agent.fatos_conversa ADD CONSTRAINT chk_fato_tipo_valor CHECK 
     OR (tipo = 'horarios_oferecidos'::text)
     OR ((tipo = 'origem_anuncio'::text) AND (detalhes IS NOT NULL))
     OR ((tipo = 'nome_informado'::text) AND (valor = ANY (ARRAY['feminino'::text, 'masculino'::text, 'ambos'::text])))
+    OR ((tipo = 'preferencia_horario'::text) AND (detalhes IS NOT NULL))
   ));
 
 -- Gênero que a terapeuta atende. Padrão "todos": terapeuta nova começa sem
@@ -348,6 +385,20 @@ DO $do$ BEGIN
     ALTER TABLE sales_agent.business_config ADD CONSTRAINT chk_genero_atendido CHECK ((genero_atendido = ANY (ARRAY['mulheres'::text, 'homens'::text, 'todos'::text])));
   END IF;
 END $do$;
+
+
+-- 4g. Conferência da resposta — tarefa 3.18, fase D2 (23/11/2026) ----------------
+-- Regra do registro das conferências: resposta aprovada é sempre enviada;
+-- reprovada só é enviada na 2ª tentativa e só quando o único motivo é a lista
+-- não oferecida. Recriada a cada execução, para que o arquivo também atualize
+-- um banco montado com a versão anterior dele.
+
+ALTER TABLE sales_agent.conferencias_resposta DROP CONSTRAINT IF EXISTS chk_conferencia_resultado;
+ALTER TABLE sales_agent.conferencias_resposta ADD CONSTRAINT chk_conferencia_resultado CHECK (
+  (aprovada = (cardinality(motivos) = 0))
+  AND ((NOT aprovada) OR (acao = 'enviar'::text))
+  AND ((acao <> 'enviar'::text) OR aprovada OR ((tentativa = 2) AND (motivos = ARRAY['lista_nao_oferecida'::text])))
+);
 
 
 -- 5. Chaves estrangeiras ---------------------------------------------------------
@@ -369,6 +420,8 @@ END $do$;
 
 ALTER SEQUENCE sales_agent.cobrancas_id_seq OWNED BY sales_agent.cobrancas.id;
 
+ALTER SEQUENCE sales_agent.conferencias_resposta_id_seq OWNED BY sales_agent.conferencias_resposta.id;
+
 ALTER SEQUENCE sales_agent.fatos_conversa_id_seq OWNED BY sales_agent.fatos_conversa.id;
 
 ALTER SEQUENCE sales_agent.n8n_chat_histories_id_seq OWNED BY sales_agent.n8n_chat_histories.id;
@@ -379,6 +432,8 @@ ALTER SEQUENCE sales_agent.n8n_chat_histories_id_seq OWNED BY sales_agent.n8n_ch
 CREATE INDEX IF NOT EXISTS idx_chat_histories_session ON sales_agent.n8n_chat_histories USING btree (session_id, id);
 
 CREATE INDEX IF NOT EXISTS idx_cobrancas_telefone ON sales_agent.cobrancas USING btree (telefone, criada_em DESC);
+
+CREATE INDEX IF NOT EXISTS idx_conferencias_resposta ON sales_agent.conferencias_resposta USING btree (telefone, criado_em DESC);
 
 CREATE INDEX IF NOT EXISTS idx_fatos_conversa ON sales_agent.fatos_conversa USING btree (telefone, tipo, criado_em DESC);
 
@@ -617,6 +672,209 @@ AS $function$
 $function$
 ;
 
+-- Quando ela pode ou prefere (preferência de horário) — tarefa 3.18, 28/10/2026.
+
+-- Hora escrita pela cliente ou pelo classificador ("19:00", "19h", "19h30", "7"),
+-- lida num lugar só. NULL se não for uma hora.
+CREATE OR REPLACE FUNCTION sales_agent.hora_do_texto(p_texto text)
+ RETURNS time without time zone
+ LANGUAGE plpgsql
+ IMMUTABLE
+AS $function$
+DECLARE
+  mh text[];
+BEGIN
+  mh := regexp_match(lower(btrim(COALESCE(p_texto, ''))), '^(\d{1,2})(?:\s*[:h]\s*(\d{2})?)?\s*h?$');
+  IF mh IS NULL THEN
+    RETURN NULL;
+  END IF;
+  RETURN make_time(mh[1]::integer, COALESCE(mh[2], '0')::integer, 0);
+EXCEPTION WHEN OTHERS THEN
+  RETURN NULL;
+END;
+$function$
+;
+
+-- Último dia em que se pode marcar (prazo máximo da terapeuta), num lugar só
+CREATE OR REPLACE FUNCTION sales_agent.ultimo_dia_para_marcar(p_agora timestamp with time zone DEFAULT now())
+ RETURNS date
+ LANGUAGE sql
+ STABLE
+AS $function$
+  SELECT (p_agora AT TIME ZONE 'America/Sao_Paulo')::date + c.janela_maxima_dias
+    FROM sales_agent.business_config_runtime AS c
+   LIMIT 1;
+$function$
+;
+
+-- Corte dos fatos antigos, num lugar só: fatos anteriores ao último sinal
+-- usado da cliente, ou mais velhos que validade_fatos_dias, não contam
+CREATE OR REPLACE FUNCTION sales_agent.corte_dos_fatos(p_telefone text, p_agora timestamp with time zone DEFAULT now())
+ RETURNS timestamp with time zone
+ LANGUAGE sql
+ STABLE
+AS $function$
+  SELECT GREATEST(p_agora - make_interval(days => c.validade_fatos_dias),
+                  (SELECT max(usada_em) FROM sales_agent.cobrancas WHERE telefone = p_telefone),
+                  '-infinity'::timestamptz)
+    FROM sales_agent.business_config_runtime AS c
+   LIMIT 1;
+$function$
+;
+
+-- Hora dita sem "da manhã" ou "da tarde/noite": de 1h a 11h59, se ela não cai
+-- no horário de atendimento da terapeuta e a mesma hora mais 12 cai, vale a de
+-- mais 12 ("depois das 7" vira 19h para quem atende à tarde e à noite).
+CREATE OR REPLACE FUNCTION sales_agent.hora_no_expediente(p_hora time without time zone)
+ RETURNS time without time zone
+ LANGUAGE sql
+ STABLE
+AS $function$
+  WITH b AS (
+    SELECT (x->>'inicio')::time AS ini, (x->>'fim')::time AS fim
+      FROM sales_agent.business_config_runtime AS c,
+           jsonb_array_elements(COALESCE(c.blocos_atendimento::jsonb, '[]'::jsonb)) AS x
+  )
+  SELECT CASE
+    WHEN p_hora >= '01:00' AND p_hora < '12:00'
+     AND NOT EXISTS (SELECT 1 FROM b WHERE p_hora BETWEEN b.ini AND b.fim)
+     AND EXISTS (SELECT 1 FROM b WHERE p_hora + interval '12 hours' BETWEEN b.ini AND b.fim)
+    THEN p_hora + interval '12 hours'
+    ELSE p_hora END;
+$function$
+;
+
+-- Faixa de horário (quando ela pode ou prefere): {"periodos": ["manha", ...],
+-- "inicio_min", "inicio_antes", "inicio_depois", "termino_max"} (HH:MM), todos
+-- opcionais. Um início (hora local) cabe na faixa se estiver num dos períodos
+-- (periodos_do_dia; sem períodos, em qualquer um) e respeitar os limites: a
+-- partir de inicio_min, antes de inicio_antes, depois de inicio_depois, e
+-- terminando (início + duração) até termino_max. Faixa nula: tudo cabe.
+CREATE OR REPLACE FUNCTION sales_agent.na_faixa(p_hora time without time zone, p_faixa jsonb, p_duracao integer)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$
+  SELECT p_faixa IS NULL OR (
+        (jsonb_typeof(p_faixa->'periodos') IS DISTINCT FROM 'array'
+         OR EXISTS (SELECT 1 FROM sales_agent.periodos_do_dia() AS p
+                     WHERE p.nome IN (SELECT jsonb_array_elements_text(p_faixa->'periodos'))
+                       AND (p.de IS NULL OR p_hora >= p.de)
+                       AND (p.ate IS NULL OR p_hora < p.ate)))
+    AND (p_faixa->>'inicio_min'    IS NULL OR p_hora >= (p_faixa->>'inicio_min')::time)
+    AND (p_faixa->>'inicio_antes'  IS NULL OR p_hora <  (p_faixa->>'inicio_antes')::time)
+    AND (p_faixa->>'inicio_depois' IS NULL OR p_hora >  (p_faixa->>'inicio_depois')::time)
+    AND (p_faixa->>'termino_max'   IS NULL
+         OR EXTRACT(EPOCH FROM p_hora) / 60 + p_duracao
+            <= EXTRACT(EPOCH FROM (p_faixa->>'termino_max')::time) / 60));
+$function$
+;
+
+-- Há algum início entre p_de e p_ate (minutos do dia, inclusive; NULL = sem
+-- limite) que cabe na faixa (mesmas regras da na_faixa)? Conta em minutos, sem
+-- passar da meia-noite. Usada para dizer por que não há horário.
+CREATE OR REPLACE FUNCTION sales_agent.faixa_permite(p_de integer, p_ate integer, p_faixa jsonb, p_duracao integer)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$
+  SELECT EXISTS (
+    SELECT 1
+      FROM sales_agent.periodos_do_dia() AS p
+     WHERE (jsonb_typeof(p_faixa->'periodos') IS DISTINCT FROM 'array'
+            OR p.nome IN (SELECT jsonb_array_elements_text(p_faixa->'periodos')))
+       AND GREATEST(COALESCE(p_de, 0),
+                    (EXTRACT(EPOCH FROM p.de) / 60)::integer,
+                    (EXTRACT(EPOCH FROM (p_faixa->>'inicio_min')::time) / 60)::integer,
+                    (EXTRACT(EPOCH FROM (p_faixa->>'inicio_depois')::time) / 60)::integer + 1)
+        <= LEAST(COALESCE(p_ate, 1439),
+                 (EXTRACT(EPOCH FROM p.ate) / 60)::integer - 1,
+                 (EXTRACT(EPOCH FROM (p_faixa->>'inicio_antes')::time) / 60)::integer - 1,
+                 (EXTRACT(EPOCH FROM (p_faixa->>'termino_max')::time) / 60)::integer - p_duracao));
+$function$
+;
+
+-- Faixa de horário por extenso, para a SITUACAO_DA_CLIENTE: "à noite (a partir
+-- das 18h)", "de manhã ou à tarde (até as 18h)", "com início a partir das 19h",
+-- "com término até as 17h (início até as 15h)" (pela duração da consulta da
+-- terapeuta), "de manhã, com término até as 10h (início até as 8h)".
+CREATE OR REPLACE FUNCTION sales_agent.fmt_faixa(p_faixa jsonb, p_duracao integer)
+ RETURNS text
+ LANGUAGE plpgsql
+ IMMUTABLE
+AS $function$
+DECLARE
+  nomes  text;
+  horas  text;
+  cods   integer[];
+  ini    text[] := '{}';
+  limite text;
+  tmax   integer;
+BEGIN
+  IF jsonb_typeof(p_faixa) IS DISTINCT FROM 'object' THEN
+    RETURN NULL;
+  END IF;
+
+  -- Períodos: os nomes e, se não houver limite de hora, as horas deles
+  IF jsonb_typeof(p_faixa->'periodos') = 'array' THEN
+    SELECT string_agg(CASE p.nome WHEN 'manha' THEN 'de manhã' WHEN 'tarde' THEN 'à tarde' ELSE 'à noite' END,
+                      ' ou ' ORDER BY p.codigo),
+           array_agg(p.codigo ORDER BY p.codigo)
+      INTO nomes, cods
+      FROM sales_agent.periodos_do_dia() AS p
+     WHERE p.nome IN (SELECT jsonb_array_elements_text(p_faixa->'periodos'));
+    IF cods[array_upper(cods, 1)] - cods[1] + 1 = array_length(cods, 1) THEN
+      -- seguidos: do começo do primeiro ao fim do último
+      SELECT CASE
+               WHEN a.de IS NULL AND z.ate IS NULL THEN NULL
+               WHEN a.de IS NULL THEN 'até as ' || sales_agent.fmt_hora(z.ate)
+               WHEN z.ate IS NULL THEN 'a partir das ' || sales_agent.fmt_hora(a.de)
+               ELSE 'das ' || sales_agent.fmt_hora(a.de) || ' às ' || sales_agent.fmt_hora(z.ate) END
+        INTO horas
+        FROM sales_agent.periodos_do_dia() AS a, sales_agent.periodos_do_dia() AS z
+       WHERE a.codigo = cods[1] AND z.codigo = cods[array_upper(cods, 1)];
+    ELSE
+      SELECT string_agg(CASE WHEN p.de IS NULL THEN 'até as ' || sales_agent.fmt_hora(p.ate)
+                              WHEN p.ate IS NULL THEN 'a partir das ' || sales_agent.fmt_hora(p.de)
+                              ELSE 'das ' || sales_agent.fmt_hora(p.de) || ' às ' || sales_agent.fmt_hora(p.ate) END,
+                         ' ou ' ORDER BY p.codigo)
+        INTO horas
+        FROM sales_agent.periodos_do_dia() AS p
+       WHERE p.codigo = ANY (cods);
+    END IF;
+  END IF;
+
+  -- Limites de hora
+  IF p_faixa->>'inicio_min' IS NOT NULL THEN
+    ini := ini || ('a partir das ' || sales_agent.fmt_hora((p_faixa->>'inicio_min')::time));
+  END IF;
+  IF p_faixa->>'inicio_depois' IS NOT NULL THEN
+    ini := ini || ('depois das ' || sales_agent.fmt_hora((p_faixa->>'inicio_depois')::time));
+  END IF;
+  IF p_faixa->>'inicio_antes' IS NOT NULL THEN
+    ini := ini || ('antes das ' || sales_agent.fmt_hora((p_faixa->>'inicio_antes')::time));
+  END IF;
+  IF cardinality(ini) > 0 THEN
+    limite := 'com início ' || array_to_string(ini, ' e ');
+  END IF;
+  IF p_faixa->>'termino_max' IS NOT NULL THEN
+    limite := COALESCE(limite || ' e término', 'com término') || ' até as '
+              || sales_agent.fmt_hora((p_faixa->>'termino_max')::time);
+    -- o início que ainda termina a tempo, se a faixa comporta a consulta
+    tmax := (EXTRACT(EPOCH FROM (p_faixa->>'termino_max')::time) / 60)::integer - p_duracao;
+    IF p_duracao IS NOT NULL AND sales_agent.faixa_permite(NULL, NULL, p_faixa, p_duracao) THEN
+      limite := limite || ' (início até as ' || sales_agent.fmt_hora(make_time(tmax / 60, tmax % 60, 0)) || ')';
+    END IF;
+  END IF;
+
+  RETURN CASE
+    WHEN nomes IS NOT NULL AND limite IS NOT NULL THEN nomes || ', ' || limite
+    WHEN nomes IS NOT NULL THEN nomes || COALESCE(' (' || horas || ')', '')
+    ELSE limite END;
+END;
+$function$
+;
+
 -- Até 11/10/2026 a agenda_horarios tinha 4 parâmetros. Em projeto que já tem
 -- a versão antiga, ela é removida: as duas juntas deixariam ambígua a chamada
 -- com 4 argumentos.
@@ -626,10 +884,13 @@ DROP FUNCTION IF EXISTS sales_agent.agenda_horarios(jsonb, text, timestamp with 
 -- (sugestões e consultas da cliente) e pela entrada interna (conferir o
 -- horário pedido). Recebe os eventos como o Google devolve e o telefone da
 -- cliente; as consultas dela (marca giulia_telefone) não ocupam horário.
--- Com p_filtro (período e/ou dia pedidos pela cliente), as sugestões saem só
--- desse recorte; sem nenhuma, motivo diz por quê. Data pedida: só ela. Dia da
--- semana pedido: a próxima ocorrência primeiro, completada pelas seguintes,
--- sem pular nenhuma que tenha vaga.
+-- Com p_filtro (faixa de horário ou período, dia da semana, data e a partir
+-- de quando, pedidos pela cliente), as sugestões saem só desse recorte (a
+-- faixa é conferida pela na_faixa); sem nenhuma, motivo diz por quê. Data
+-- pedida: só ela. A partir de uma data: só dali em diante (data pedida vale
+-- mais). Dia da semana pedido: a próxima ocorrência primeiro, completada pelas
+-- seguintes, sem pular nenhuma que tenha vaga. Devolve também o último dia do
+-- prazo de marcação (ultimo_dia_para_marcar).
 -- Devolve só dados; os textos para a Giulia ficam no workflow.
 CREATE OR REPLACE FUNCTION sales_agent.agenda_horarios(p_eventos jsonb, p_telefone text, p_inicio timestamp with time zone DEFAULT NULL::timestamp with time zone, p_agora timestamp with time zone DEFAULT now(), p_filtro jsonb DEFAULT NULL::jsonb)
  RETURNS jsonb
@@ -649,9 +910,9 @@ DECLARE
   duracao    integer;
   intervalo  integer;
   min_horas  integer;
-  janela     integer;
   minimo     timestamptz;
   limite     timestamptz;
+  ultimo     date;
   hoje       date;
   inicio_sug timestamptz;
   lm         timestamp;
@@ -673,9 +934,10 @@ DECLARE
   achou      boolean;
   per        integer;
   -- Recorte pedido pela cliente (p_filtro)
-  f_per      integer;
+  f_faixa    jsonb;    -- faixa de horário (na_faixa)
   f_dow      integer;
   f_data     date;
+  f_ini      date;     -- a partir de: data de início pedida
   semana     boolean;  -- pediu um dia da semana (sem data)
   -- Candidatos (todo início possível nos primeiros dias com vaga) e escolhidos
   c_t        timestamptz[] := '{}';
@@ -699,23 +961,39 @@ BEGIN
   duracao   := cfg.duracao_consulta_minutos;
   intervalo := cfg.intervalo_entre_consultas_minutos;
   min_horas := cfg.antecedencia_minima_horas;
-  janela    := cfg.janela_maxima_dias;
   hoje      := (p_agora AT TIME ZONE tz)::date;
   minimo    := p_agora + make_interval(hours => min_horas);
-  limite    := ((hoje + janela + 1)::timestamp AT TIME ZONE tz) - interval '1 millisecond';
+  ultimo    := sales_agent.ultimo_dia_para_marcar(p_agora);
+  limite    := ((ultimo + 1)::timestamp AT TIME ZONE tz) - interval '1 millisecond';
 
-  -- Recorte pedido: período (manha, tarde, noite), dia da semana (1 = segunda) e/ou data
+  -- Recorte pedido: faixa de horário (na_faixa; "periodo", um nome de
+  -- período, vale como a faixa desse período), dia da semana (1 = segunda),
+  -- data e/ou data de início (a partir de)
   IF jsonb_typeof(p_filtro) = 'object' THEN
-    SELECT p.codigo INTO f_per FROM sales_agent.periodos_do_dia() AS p
-     WHERE p.nome = translate(lower(btrim(COALESCE(p_filtro->>'periodo', ''))), 'ã', 'a');
+    IF jsonb_typeof(p_filtro->'faixa') = 'object' THEN
+      f_faixa := NULLIF(p_filtro->'faixa', '{}'::jsonb);
+    ELSE
+      SELECT jsonb_build_object('periodos', jsonb_build_array(p.nome)) INTO f_faixa
+        FROM sales_agent.periodos_do_dia() AS p
+       WHERE p.nome = translate(lower(btrim(COALESCE(p_filtro->>'periodo', ''))), 'ã', 'a');
+    END IF;
     f_dow := CASE WHEN (p_filtro->>'dia_semana') ~ '^[1-7]$' THEN (p_filtro->>'dia_semana')::integer END;
     BEGIN
       f_data := (p_filtro->>'data')::date;
     EXCEPTION WHEN OTHERS THEN
       f_data := NULL;
     END;
+    BEGIN
+      f_ini := (p_filtro->>'a_partir')::date;
+    EXCEPTION WHEN OTHERS THEN
+      f_ini := NULL;
+    END;
   END IF;
   semana := f_dow IS NOT NULL AND f_data IS NULL;
+  -- Data única pedida vale mais que a data de início
+  IF f_data IS NOT NULL THEN
+    f_ini := NULL;
+  END IF;
 
   -- Sugestões começam na hora cheia ou meia hora seguinte à antecedência:
   -- agora + 48 h às 13h22 vira 13h30. Evita oferecer um horário quebrado
@@ -784,7 +1062,8 @@ BEGIN
   --      das já escolhidas (evita três ofertas na mesma hora);
   --   3. se nada disso couber, o primeiro horário que as regras aceitarem.
   IF erro IS NULL AND p_inicio IS NULL THEN
-    dia := hoje;
+    -- Com data de início pedida, a busca começa nela (a antecedência continua valendo)
+    dia := GREATEST(hoje, COALESCE(f_ini, hoje));
     WHILE ((dia::timestamp AT TIME ZONE tz) <= limite) AND dias_vaga < max_dias LOOP
       EXIT WHEN f_data IS NOT NULL AND dia > f_data;
       IF (f_data IS NULL OR dia = f_data) AND (f_dow IS NULL OR EXTRACT(ISODOW FROM dia)::integer = f_dow) THEN
@@ -795,7 +1074,7 @@ BEGIN
             SELECT p.codigo INTO per FROM sales_agent.periodos_do_dia() AS p
              WHERE (p.de IS NULL OR (t AT TIME ZONE tz)::time >= p.de)
                AND (p.ate IS NULL OR (t AT TIME ZONE tz)::time < p.ate);
-            IF f_per IS NULL OR per = f_per THEN
+            IF sales_agent.na_faixa((t AT TIME ZONE tz)::time, f_faixa, duracao) THEN
               c_t   := c_t || t;
               c_dia := c_dia || dia;
               c_per := c_per || per;
@@ -853,23 +1132,25 @@ BEGIN
     SELECT COALESCE(jsonb_agg(jsonb_build_object('inicio', x, 'fmt', sales_agent.fmt_data_hora(x)) ORDER BY x), '[]'::jsonb)
       INTO sugestoes FROM unnest(s_t) AS x;
 
-    -- Recorte pedido sem nenhum horário: o expediente não tem esse dia ou
-    -- período, a data fica fora da antecedência ou do prazo, ou está ocupado
-    IF qtd = 0 AND (f_per IS NOT NULL OR f_dow IS NOT NULL OR f_data IS NOT NULL) THEN
+    -- Recorte pedido sem nenhum horário: a faixa não comporta a consulta, o
+    -- expediente não tem esse dia ou essa faixa, a data fica fora da
+    -- antecedência ou do prazo, ou está ocupado
+    IF qtd = 0 AND (f_faixa IS NOT NULL OR f_dow IS NOT NULL OR f_data IS NOT NULL OR f_ini IS NOT NULL) THEN
       motivo := CASE
+        WHEN f_faixa IS NOT NULL AND NOT sales_agent.faixa_permite(NULL, NULL, f_faixa, duracao) THEN 'faixa_curta'
         WHEN NOT EXISTS (
           SELECT 1
             FROM jsonb_array_elements(blocos) AS b
-            LEFT JOIN sales_agent.periodos_do_dia() AS p ON p.codigo = f_per
            WHERE (COALESCE(f_dow, EXTRACT(ISODOW FROM f_data)::integer) IS NULL
                   OR (b->>'dia')::integer = COALESCE(f_dow, EXTRACT(ISODOW FROM f_data)::integer))
-             -- o bloco permite começar entre o início dele e o fim menos a duração
-             AND (b->>'fim')::time - make_interval(mins => duracao) >= (b->>'inicio')::time
-             AND (f_per IS NULL OR ((p.ate IS NULL OR (b->>'inicio')::time < p.ate)
-                                AND (p.de IS NULL OR (b->>'fim')::time - make_interval(mins => duracao) >= p.de))))
+             -- o bloco permite começar, dentro da faixa, entre o início dele e o fim menos a duração
+             AND sales_agent.faixa_permite((EXTRACT(EPOCH FROM (b->>'inicio')::time) / 60)::integer,
+                                           (EXTRACT(EPOCH FROM (b->>'fim')::time) / 60)::integer - duracao,
+                                           f_faixa, duracao))
           THEN 'fora_do_expediente'
         WHEN f_data IS NOT NULL AND ((f_data + 1)::timestamp AT TIME ZONE tz) <= minimo THEN 'antecedencia'
         WHEN f_data IS NOT NULL AND (f_data::timestamp AT TIME ZONE tz) > limite THEN 'fora_do_prazo'
+        WHEN f_ini IS NOT NULL AND (f_ini::timestamp AT TIME ZONE tz) > limite THEN 'fora_do_prazo'
         ELSE 'sem_vaga' END;
     END IF;
   END IF;
@@ -898,7 +1179,9 @@ BEGIN
     'livre',      livre,
     'motivo',     motivo,
     'inicio_fmt', CASE WHEN p_inicio IS NOT NULL THEN sales_agent.fmt_data_hora(p_inicio) END,
-    'duracao_minutos', duracao);
+    'duracao_minutos', duracao,
+    -- Último dia em que se pode marcar (prazo máximo), para a linha da fatos_e_etapa
+    'ultimo_dia', ultimo);
 END;
 $function$
 ;
@@ -946,10 +1229,97 @@ END;
 $function$
 ;
 
+-- Quando ela pode ou prefere, atualizado pelo que ela disse nesta mensagem
+-- (classificador). Regras:
+-- - uma faixa nova (período ou par de períodos, hora de início, hora de
+--   término, mais cedo ou mais tarde) substitui a anterior inteira; "qualquer"
+--   no período (ou os três períodos), sem hora, limpa a faixa;
+-- - hora dita sem "da manhã" ou "da tarde": hora_no_expediente;
+-- - mais cedo e mais tarde contam a partir das horas do dia dos horários
+--   oferecidos por último (p_ofertados); sem eles, nada muda;
+-- - uma data de início nova (a partir de) substitui a anterior; "qualquer"
+--   limpa; data além do prazo de marcação não fica; com uma data única pedida
+--   na mensagem, a data de início não conta (mesma regra da agenda_horarios).
+-- Devolve a preferência inteira: {"faixa": {...}, "a_partir": "AAAA-MM-DD"},
+-- com as chaves que valem ({} = nenhuma). Não grava nada.
+CREATE OR REPLACE FUNCTION sales_agent.preferencia_nova(p_anterior jsonb, p_classificacao jsonb, p_ofertados jsonb, p_agora timestamp with time zone DEFAULT now())
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE
+AS $function$
+DECLARE
+  tz constant text := 'America/Sao_Paulo';
+  c     jsonb := CASE WHEN jsonb_typeof(p_classificacao) = 'object' THEN p_classificacao ELSE '{}'::jsonb END;
+  pref  jsonb := CASE WHEN jsonb_typeof(p_anterior) = 'object' THEN p_anterior ELSE '{}'::jsonb END;
+  per   text;
+  pers  jsonb;
+  n     integer := 0;
+  hmin  time;
+  hmax  time;
+  aj    text;
+  ref   time;
+  hoje  date;
+  ini   date;
+BEGIN
+  hoje := (p_agora AT TIME ZONE tz)::date;
+
+  -- Período ou par de períodos: só nomes da periodos_do_dia, na ordem do dia
+  per := translate(lower(btrim(COALESCE(c->>'periodo_pedido', ''))), 'ã', 'a');
+  IF per <> '' AND NOT EXISTS (SELECT 1 FROM unnest(string_to_array(per, '_')) AS x
+                                WHERE x NOT IN (SELECT nome FROM sales_agent.periodos_do_dia())) THEN
+    SELECT jsonb_agg(p.nome ORDER BY p.codigo), count(*)
+      INTO pers, n
+      FROM sales_agent.periodos_do_dia() AS p
+     WHERE p.nome = ANY (string_to_array(per, '_'));
+  END IF;
+  IF n = 3 THEN
+    -- os três períodos: o mesmo que "qualquer"
+    pers := NULL;
+    per  := 'qualquer';
+  END IF;
+
+  hmin := sales_agent.hora_no_expediente(sales_agent.hora_do_texto(c->>'hora_inicio_minima'));
+  hmax := sales_agent.hora_no_expediente(sales_agent.hora_do_texto(c->>'hora_termino_maxima'));
+
+  aj := lower(btrim(COALESCE(c->>'ajuste_horario', '')));
+  IF aj IN ('mais_cedo', 'mais_tarde') AND jsonb_typeof(p_ofertados) = 'array' THEN
+    SELECT CASE WHEN aj = 'mais_cedo' THEN min(o.h) ELSE max(o.h) END
+      INTO ref
+      FROM (SELECT ((x #>> '{}')::timestamptz AT TIME ZONE tz)::time AS h
+              FROM jsonb_array_elements(p_ofertados) AS x) AS o;
+  END IF;
+
+  IF pers IS NOT NULL OR hmin IS NOT NULL OR hmax IS NOT NULL OR ref IS NOT NULL THEN
+    pref := pref || jsonb_build_object('faixa', jsonb_strip_nulls(jsonb_build_object(
+      'periodos',      pers,
+      'inicio_min',    to_char(hmin, 'HH24:MI'),
+      'inicio_antes',  CASE WHEN aj = 'mais_cedo'  THEN to_char(ref, 'HH24:MI') END,
+      'inicio_depois', CASE WHEN aj = 'mais_tarde' THEN to_char(ref, 'HH24:MI') END,
+      'termino_max',   to_char(hmax, 'HH24:MI'))));
+  ELSIF per = 'qualquer' THEN
+    pref := pref - 'faixa';
+  END IF;
+
+  IF lower(btrim(COALESCE(c->>'a_partir_de', ''))) = 'qualquer' THEN
+    pref := pref - 'a_partir';
+  ELSIF sales_agent.proxima_data(btrim(COALESCE(c->>'dia_pedido', '')), hoje) IS NULL THEN
+    ini := sales_agent.proxima_data(btrim(COALESCE(c->>'a_partir_de', '')), hoje);
+    IF ini IS NOT NULL AND ini <= sales_agent.ultimo_dia_para_marcar(p_agora) THEN
+      pref := pref || jsonb_build_object('a_partir', to_char(ini, 'YYYY-MM-DD'));
+    END IF;
+  END IF;
+
+  RETURN pref;
+END;
+$function$
+;
+
 -- Grava o que o classificador achou na mensagem da cliente.
 -- "nada" e vazio não são gravados: só sim, não e os tipos de objeção.
 -- O horário pedido é conferido pela agenda_horarios com os eventos que o
 -- workflow já buscou; só vira fato se estiver livre.
+-- Quando ela pode ou prefere: a preferência anterior, atualizada pela
+-- preferencia_nova, é gravada inteira quando muda (preferencia_horario).
 CREATE OR REPLACE FUNCTION sales_agent.registrar_fatos_mensagem(p_telefone text, p_wamid text, p_classificacao jsonb, p_eventos jsonb, p_referral jsonb DEFAULT NULL::jsonb, p_agora timestamp with time zone DEFAULT now())
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -964,7 +1334,6 @@ DECLARE
   d_txt       text;
   h_txt       text;
   dia_txt     text;
-  mh          text[];
   hoje        date;
   dt          date;
   hr          time;
@@ -972,6 +1341,10 @@ DECLARE
   dow         integer;
   r           jsonb;
   horario     jsonb;
+  corte       timestamptz;
+  pref_ant    jsonb;
+  ofertados   jsonb;
+  pref        jsonb;
 BEGIN
   hoje := (p_agora AT TIME ZONE tz)::date;
 
@@ -989,21 +1362,33 @@ BEGIN
     END;
   END LOOP;
 
+  -- Quando ela pode ou prefere: a preferência anterior (depois do corte),
+  -- atualizada pelo que ela disse nesta mensagem (preferencia_nova). Só grava
+  -- se mudou; a nova é guardada inteira.
+  corte := sales_agent.corte_dos_fatos(p_telefone, p_agora);
+  SELECT detalhes INTO pref_ant FROM sales_agent.fatos_conversa
+   WHERE telefone = p_telefone AND tipo = 'preferencia_horario' AND criado_em > corte
+   ORDER BY criado_em DESC, id DESC LIMIT 1;
+  SELECT detalhes->'horarios' INTO ofertados FROM sales_agent.fatos_conversa
+   WHERE telefone = p_telefone AND tipo = 'horarios_oferecidos' AND criado_em > corte
+   ORDER BY criado_em DESC, id DESC LIMIT 1;
+  pref := sales_agent.preferencia_nova(COALESCE(pref_ant, '{}'::jsonb), c, ofertados, p_agora);
+  IF pref IS DISTINCT FROM COALESCE(pref_ant, '{}'::jsonb) THEN
+    INSERT INTO sales_agent.fatos_conversa (telefone, tipo, detalhes, origem, wamid, criado_em)
+    VALUES (p_telefone, 'preferencia_horario', pref, 'classificador', p_wamid, p_agora);
+    gravados := gravados || 'preferencia_horario'::text;
+  END IF;
+
   -- Horário escolhido ou pedido
   d_txt   := btrim(COALESCE(c->>'horario_data', ''));
   h_txt   := lower(btrim(COALESCE(c->>'horario_hora', '')));
   dia_txt := btrim(COALESCE(c->>'horario_dia_semana', ''));
   IF d_txt <> '' AND h_txt <> '' THEN
-    mh := regexp_match(h_txt, '^(\d{1,2})(?:\s*[:h]\s*(\d{2})?)?\s*h?$');
     dt := sales_agent.proxima_data(d_txt, hoje);
-    BEGIN
-      IF mh IS NULL THEN
-        RAISE EXCEPTION 'formato';
-      END IF;
-      hr := make_time(mh[1]::integer, COALESCE(mh[2], '0')::integer, 0);
-    EXCEPTION WHEN OTHERS THEN
+    hr := sales_agent.hora_do_texto(h_txt);
+    IF hr IS NULL THEN
       dt := NULL;
-    END;
+    END IF;
 
     IF dt IS NULL THEN
       horario := jsonb_build_object('resultado', 'invalido', 'data', d_txt, 'hora', h_txt);
@@ -1104,6 +1489,8 @@ DECLARE
   nome_v       text;
   perfil_conf  boolean := false;
   perfil_caso  text;
+  pref         jsonb;
+  pref_em      timestamptz;
   etapa        text;
   primeira     boolean;
   linhas       text[] := '{}';
@@ -1114,9 +1501,7 @@ BEGIN
   -- Fatos anteriores ao corte não contam (continuam no registro):
   -- o último sinal usado encerra a venda anterior; e uma decisão com mais
   -- de validade_fatos_dias já não é atual.
-  corte := GREATEST(p_agora - make_interval(days => cfg.validade_fatos_dias),
-                    (SELECT max(usada_em) FROM sales_agent.cobrancas WHERE telefone = p_telefone),
-                    '-infinity'::timestamptz);
+  corte := sales_agent.corte_dos_fatos(p_telefone, p_agora);
 
   -- Agenda: consultas futuras da cliente
   ag := sales_agent.agenda_horarios(p_eventos, p_telefone, NULL, p_agora);
@@ -1265,24 +1650,51 @@ BEGIN
     linhas := linhas || ('Disse que ia pensar, em ' || to_char(pensar_em AT TIME ZONE tz, 'DD/MM') || '.');
   END IF;
 
+  -- Quando ela pode ou prefere (preferência de horário), a mais recente, com
+  -- a data em que foi dita (lida pela fatos_e_etapa)
+  SELECT detalhes, criado_em INTO pref, pref_em FROM sales_agent.fatos_conversa
+   WHERE telefone = p_telefone AND tipo = 'preferencia_horario' AND criado_em > corte
+   ORDER BY criado_em DESC, id DESC LIMIT 1;
+
   RETURN jsonb_build_object('etapa', etapa, 'primeira_resposta', primeira, 'linhas', to_jsonb(linhas),
                             'valores_informados', valores_ok, 'perfil_a_confirmar', perfil_conf,
-                            'perfil_caso', perfil_caso);
+                            'perfil_caso', perfil_caso,
+                            -- O horário escolhido vigente (o da linha), lido pela entrada
+                            -- interna: a Verificar Horário diz se a Giulia conferiu o horário
+                            -- que a cliente escolheu. E se a conversa já teve horários
+                            -- oferecidos, lido pela montagem do prompt na Oferta.
+                            'horario_escolhido', CASE WHEN h_ok THEN h_ini END,
+                            'horarios_ja_oferecidos', EXISTS (SELECT 1 FROM sales_agent.fatos_conversa
+                                                               WHERE telefone = p_telefone AND tipo = 'horarios_oferecidos'
+                                                                 AND criado_em > corte),
+                            'preferencia', CASE WHEN pref IS NOT NULL AND pref <> '{}'::jsonb
+                                                THEN pref || jsonb_build_object('dita_em', to_char(pref_em AT TIME ZONE tz, 'YYYY-MM-DD')) END);
 END;
 $function$
 ;
 
+-- Até 28/10/2026 a fmt_motivo tinha 1 parâmetro. Em projeto que já tem a
+-- versão antiga, ela é removida: as duas juntas deixariam ambígua a chamada
+-- com 1 argumento.
+DROP FUNCTION IF EXISTS sales_agent.fmt_motivo(text);
+
 -- Motivo de um horário não estar disponível, por extenso, para o prompt.
-CREATE OR REPLACE FUNCTION sales_agent.fmt_motivo(p_motivo text)
+-- A antecedência não tem texto (NULL): a cliente ouve só que não há horário,
+-- sem o motivo (decisão de 11/11/2026); quem chama tira o parêntese.
+CREATE OR REPLACE FUNCTION sales_agent.fmt_motivo(p_motivo text, p_duracao integer DEFAULT NULL::integer)
  RETURNS text
  LANGUAGE sql
  IMMUTABLE
 AS $function$
   SELECT CASE p_motivo
-    WHEN 'antecedencia'       THEN 'fica antes da antecedência mínima para marcar'
+    -- Antecedência: sem texto (NULL). A cliente ouve só que não há horário,
+    -- sem o motivo (decisão de 11/11/2026); as linhas tiram o parêntese.
+    WHEN 'antecedencia'       THEN NULL
     WHEN 'fora_do_prazo'      THEN 'fica além do prazo máximo para marcar'
     WHEN 'fora_do_expediente' THEN 'fora do horário de atendimento'
     WHEN 'sem_vaga'           THEN 'tudo ocupado'
+    WHEN 'faixa_curta'        THEN CASE WHEN p_duracao IS NULL THEN 'a consulta não cabe nessa faixa'
+                                        ELSE 'a consulta dura ' || sales_agent.fmt_duracao(p_duracao) || ' e não cabe nessa faixa' END
     ELSE 'ocupado' END;
 $function$
 ;
@@ -1298,9 +1710,66 @@ AS $function$
 $function$
 ;
 
+-- Até 11/11/2026 a falou_de_horarios tinha 3 parâmetros. Em projeto que já
+-- tem a versão antiga, ela é removida: as duas juntas deixariam ambígua a
+-- chamada com 3 argumentos.
+DROP FUNCTION IF EXISTS sales_agent.falou_de_horarios(jsonb, jsonb, text);
+
+-- Nesta mensagem, a cliente falou de quando pode fazer a consulta? Lê o
+-- classificador e o registro desta mensagem (registrar_fatos_mensagem). No
+-- Fechamento, quando ela só disse quando pode ou prefere, conta só sem
+-- horário escolhido ou quando o horário escolhido não fica dentro disso
+-- (p_escolhido_cabe, calculado pela fatos_e_etapa); se fica, é a confirmação.
+-- Usada pela fatos_e_etapa, para a montagem do prompt (fase D1).
+CREATE OR REPLACE FUNCTION sales_agent.falou_de_horarios(p_classificacao jsonb, p_registro jsonb, p_etapa text, p_escolhido_cabe boolean DEFAULT NULL::boolean)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$
+  -- Nesta mensagem, ela falou de quando pode fazer a consulta? Pelo
+  -- classificador e pelo registro desta mensagem (registrar_fatos_mensagem).
+  WITH c AS (
+    SELECT CASE WHEN jsonb_typeof(p_classificacao) = 'object' THEN p_classificacao ELSE '{}'::jsonb END AS c
+  )
+  SELECT CASE
+    WHEN p_etapa = 'fora_do_perfil' THEN false
+    -- Hora exata livre, dia da semana que não bate com a data ou agenda com
+    -- erro: a resposta é sobre aquele horário, não sobre a lista
+    WHEN p_registro->'horario'->>'resultado' IN ('livre', 'dia_nao_bate', 'erro_agenda') THEN false
+    -- Hora exata que não está livre
+    WHEN p_registro->'horario'->>'resultado' = 'indisponivel' THEN true
+    -- Pedido de horários: perguntou pelos horários, pediu mais cedo ou mais
+    -- tarde, um dia, ou a partir de uma data. Vale em qualquer etapa.
+    WHEN c->>'pediu_horarios' = 'sim'
+      OR c->>'ajuste_horario' IN ('mais_cedo', 'mais_tarde')
+      OR btrim(COALESCE(c->>'dia_pedido', '')) ~ '^\d{1,2}/\d{1,2}'
+      OR sales_agent.dia_iso(c->>'dia_pedido') IS NOT NULL
+      OR btrim(COALESCE(c->>'a_partir_de', '')) ~ '^\d{1,2}/\d{1,2}' THEN true
+    -- Quando ela pode ou prefere (período, hora de início ou de término,
+    -- "qualquer"): antes da decisão. No Fechamento, só sem horário
+    -- escolhido ou quando o horário escolhido não fica dentro de quando ela
+    -- pode ou prefere agora (p_escolhido_cabe, da fatos_e_etapa); se fica,
+    -- é a confirmação do horário escolhido.
+    WHEN p_etapa IN ('chegada', 'qualificacao', 'oferta')
+      OR (p_etapa = 'fechamento' AND p_escolhido_cabe IS NOT TRUE) THEN
+         COALESCE(c->>'periodo_pedido', 'nada') NOT IN ('', 'nada')
+      OR btrim(COALESCE(c->>'hora_inicio_minima', '')) <> ''
+      OR btrim(COALESCE(c->>'hora_termino_maxima', '')) <> ''
+      OR btrim(COALESCE(c->>'a_partir_de', '')) <> ''
+      OR COALESCE(p_registro->'gravados', '[]'::jsonb) ? 'preferencia_horario'
+    ELSE false
+  END
+  FROM c
+$function$
+;
+
 -- Chamada única do n8n antes da Giulia responder: grava os fatos da mensagem
--- e devolve a etapa e as linhas de fatos para o prompt. Com período ou dia
--- pedido, devolve também os horários livres desse recorte (horarios_pedidos).
+-- e devolve a etapa e as linhas de fatos para o prompt. Os horários saem da
+-- agenda_horarios dentro de quando ela pode ou prefere (preferência de
+-- horário); com período, faixa ou dia pedido, devolve também os horários
+-- livres desse recorte (horarios_pedidos). Devolve falou_de_horarios, lido
+-- pela montagem do prompt. A antecedência nunca vai como motivo: a cliente
+-- ouve só que não há horário.
 CREATE OR REPLACE FUNCTION sales_agent.fatos_e_etapa(p_telefone text, p_wamid text, p_classificacao jsonb, p_eventos jsonb, p_referral jsonb DEFAULT NULL::jsonb, p_agora timestamp with time zone DEFAULT now())
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1316,14 +1785,25 @@ DECLARE
   hoje    date;
   linhas  jsonb;
   c       jsonb;
-  per     record;
   dia_txt text;
   f_data  date;
   f_dow   integer;
+  f_ini   date;
+  ultimo  date;
+  dur     integer;
+  pref    jsonb;
+  faixa   jsonb;
+  p_ini   date;
+  agp     jsonb;
   ag      jsonb;
+  ag2     jsonb;
   recorte text;
   pedidos jsonb;
   genero  text;
+  esc     timestamptz;
+  cabe    boolean;
+  d_prox  date;
+  pulados text;
   wpp_fora boolean := false;
 BEGIN
   reg := sales_agent.registrar_fatos_mensagem(p_telefone, p_wamid, p_classificacao, p_eventos, p_referral, p_agora);
@@ -1334,8 +1814,8 @@ BEGIN
   -- motivo. O que a Giulia faz com isso está no prompt.
   h := reg->'horario';
   IF h->>'resultado' = 'indisponivel' THEN
-    linhas := linhas || to_jsonb('Horário pedido nesta mensagem: ' || (h->>'fmt') || ' — não disponível (conferido agora): '
-      || sales_agent.fmt_motivo(h->>'motivo') || '.');
+    linhas := linhas || to_jsonb('Horário pedido nesta mensagem: ' || (h->>'fmt') || ' — não disponível (conferido agora)'
+      || COALESCE(': ' || sales_agent.fmt_motivo(h->>'motivo'), '') || '.');
   ELSIF h->>'resultado' = 'dia_nao_bate' THEN
     -- O dia da semana que ela disse não combina com a data (bug #25): o dia
     -- citado sai pelo nome padrão (dia_iso + fmt_dias), nunca pelo texto livre.
@@ -1360,41 +1840,124 @@ BEGIN
          END || '.');
   END IF;
 
-  -- Pedido de horários de um período e/ou de um dia, sem hora exata: as opções
-  -- livres saem só desse recorte, pela mesma agenda_horarios. Havendo, elas vão
-  -- para HORARIOS_DISPONIVEIS no lugar das sugestões gerais (horarios_pedidos);
-  -- a linha diz só o que ela pediu, sem instrução que contradiga outra seção.
+  -- Quando ela pode ou prefere (preferência guardada pela
+  -- registrar_fatos_mensagem, já com esta mensagem) e o que ela perguntou nesta
+  -- mensagem: uma data, um dia da semana, ou um "a partir de" além do prazo, que
+  -- não fica guardado. Os horários livres saem da mesma agenda_horarios, dentro
+  -- da preferência. Havendo, vão para HORARIOS_DISPONIVEIS no lugar das
+  -- sugestões gerais (horarios_pedidos). As linhas só informam fatos.
   c := CASE WHEN jsonb_typeof(p_classificacao) = 'object' THEN p_classificacao ELSE '{}'::jsonb END;
-  SELECT * INTO per FROM sales_agent.periodos_do_dia() AS p
-   WHERE p.nome = translate(lower(btrim(COALESCE(c->>'periodo_pedido', ''))), 'ã', 'a');
+  hoje   := (p_agora AT TIME ZONE tz)::date;
+  ultimo := sales_agent.ultimo_dia_para_marcar(p_agora);
+  SELECT duracao_consulta_minutos INTO dur FROM sales_agent.business_config_runtime LIMIT 1;
+  pref   := sit->'preferencia';
+  faixa  := NULLIF(pref->'faixa', '{}'::jsonb);
+  -- data de início que já chegou não muda nada
+  p_ini  := NULLIF(GREATEST((pref->>'a_partir')::date, hoje), hoje);
   dia_txt := btrim(COALESCE(c->>'dia_pedido', ''));
-  f_data  := sales_agent.proxima_data(dia_txt, (p_agora AT TIME ZONE tz)::date);
+  f_data  := sales_agent.proxima_data(dia_txt, hoje);
   f_dow   := CASE WHEN f_data IS NULL THEN sales_agent.dia_iso(dia_txt) END;
-  IF (per.codigo IS NOT NULL OR f_data IS NOT NULL OR f_dow IS NOT NULL)
+  -- A partir de uma data, sem data única pedida: dentro do prazo, ela já está
+  -- na preferência; além do prazo, vale só nesta mensagem
+  f_ini   := CASE WHEN f_data IS NULL
+                  THEN sales_agent.proxima_data(btrim(COALESCE(c->>'a_partir_de', '')), hoje) END;
+  IF f_ini <= ultimo THEN
+    f_ini := NULL;
+  END IF;
+
+  -- Preferência: a linha, com a data em que foi dita, e os horários livres dentro dela
+  IF faixa IS NOT NULL OR p_ini IS NOT NULL THEN
+    agp := sales_agent.agenda_horarios(p_eventos, p_telefone, NULL, p_agora,
+             jsonb_strip_nulls(jsonb_build_object('faixa', faixa, 'a_partir', p_ini)));
+    -- A linha diz que esta preferência substitui o que ela disse antes: no
+    -- histórico ficam as anteriores, e a Giulia as somava (29/10)
+    linhas := linhas || to_jsonb('Quando ela pode ou prefere (atualizado em ' || to_char((pref->>'dita_em')::date, 'DD/MM')
+      || '; vale no lugar do que ela disse antes): '
+      || concat_ws(', ',
+           CASE WHEN p_ini IS NOT NULL THEN 'a partir de ' || to_char(p_ini, 'DD/MM')
+                || ' (' || sales_agent.fmt_dias(ARRAY[EXTRACT(ISODOW FROM p_ini)::integer]) || ')' END,
+           sales_agent.fmt_faixa(faixa, dur))
+      || CASE WHEN agp->>'erro' IS NULL AND jsonb_array_length(agp->'sugestoes') = 0
+              THEN ' — nenhum disponível' || COALESCE(' (' || sales_agent.fmt_motivo(agp->>'motivo', dur) || ')', '') ELSE '' END
+      || '.');
+  END IF;
+
+  -- Horário escolhido: fica dentro de quando ela pode ou prefere agora (faixa
+  -- e data de início)? NULL sem horário escolhido. No Fechamento, decide se
+  -- ela falou de horários (falou_de_horarios) e, quando o que ela pode ou
+  -- prefere mudou nesta mensagem, vira linha (rodada de 06/11, execução 6890)
+  esc := (sit->>'horario_escolhido')::timestamptz;
+  IF esc IS NOT NULL THEN
+    cabe := sales_agent.na_faixa((esc AT TIME ZONE tz)::time, faixa, dur)
+            AND (p_ini IS NULL OR (esc AT TIME ZONE tz)::date >= p_ini);
+    IF sit->>'etapa' = 'fechamento' AND COALESCE(reg->'gravados', '[]'::jsonb) ? 'preferencia_horario' THEN
+      linhas := linhas || to_jsonb('O horário escolhido ' || CASE WHEN cabe THEN 'fica' ELSE 'não fica' END
+        || ' dentro de quando ela pode ou prefere.');
+    END IF;
+  END IF;
+
+  -- O que ela perguntou nesta mensagem (sem hora exata livre), dentro da preferência
+  IF (f_data IS NOT NULL OR f_dow IS NOT NULL OR f_ini IS NOT NULL)
      AND COALESCE(h->>'resultado', '') <> 'livre' THEN
     ag := sales_agent.agenda_horarios(p_eventos, p_telefone, NULL, p_agora,
-            jsonb_strip_nulls(jsonb_build_object('periodo', per.nome, 'dia_semana', f_dow, 'data', f_data)));
+            jsonb_strip_nulls(jsonb_build_object('faixa', faixa, 'dia_semana', f_dow, 'data', f_data,
+                                                 'a_partir', COALESCE(f_ini, p_ini))));
     recorte := btrim(
       CASE WHEN f_data IS NOT NULL THEN 'no dia ' || to_char(f_data, 'DD/MM')
                                         || ' (' || sales_agent.fmt_dias(ARRAY[EXTRACT(ISODOW FROM f_data)::integer]) || ')'
            WHEN f_dow IS NOT NULL THEN CASE WHEN f_dow >= 6 THEN 'no ' ELSE 'na ' END || sales_agent.fmt_dias(ARRAY[f_dow])
            ELSE '' END
-      || CASE per.nome
-           WHEN 'manha' THEN ' de manhã (até as ' || sales_agent.fmt_hora(per.ate) || ')'
-           WHEN 'tarde' THEN ' à tarde (das ' || sales_agent.fmt_hora(per.de) || ' às ' || sales_agent.fmt_hora(per.ate) || ')'
-           WHEN 'noite' THEN ' à noite (a partir das ' || sales_agent.fmt_hora(per.de) || ')'
-           ELSE '' END);
+      || CASE WHEN f_ini IS NOT NULL THEN ' a partir de ' || to_char(f_ini, 'DD/MM')
+                                         || ' (' || sales_agent.fmt_dias(ARRAY[EXTRACT(ISODOW FROM f_ini)::integer]) || ')'
+              ELSE '' END);
     -- Agenda com erro: o texto de HORARIOS_DISPONIVEIS já orienta a Giulia
     IF ag->>'erro' IS NULL THEN
       IF jsonb_array_length(ag->'sugestoes') > 0 THEN
-        pedidos := jsonb_build_object('texto', sales_agent.fmt_sugestoes(ag->'sugestoes'),
-                                      'sugestoes', ag->'sugestoes');
-        linhas := linhas || to_jsonb('Ela pediu horários ' || recorte || '.');
-      ELSE
+        pedidos := ag;
+        -- Dia da semana pedido: as datas desse dia, da mais próxima (a partir
+        -- de amanhã, ou da data de início) até antes do primeiro horário da
+        -- lista, ficaram sem horário. A linha diz quais, sem o motivo (rodada
+        -- de 11/11, execução 6899: "sim, tem horários na quinta" sem dizer
+        -- que a quinta de amanhã não tinha)
+        IF f_dow IS NOT NULL THEN
+          d_prox := GREATEST(hoje + 1, COALESCE(p_ini, hoje + 1));
+          d_prox := d_prox + (f_dow - EXTRACT(ISODOW FROM d_prox)::integer + 7) % 7;
+          SELECT regexp_replace(string_agg(to_char(g.d, 'DD/MM'), ', ' ORDER BY g.d), ', ([^,]*)$', ' e \1')
+            INTO pulados
+            FROM generate_series(d_prox::timestamp,
+                                 (SELECT min(((s->>'inicio')::timestamptz AT TIME ZONE tz)::date)
+                                    FROM jsonb_array_elements(ag->'sugestoes') AS s) - 1,
+                                 interval '7 days') AS g(d);
+        END IF;
+        linhas := linhas || to_jsonb('Ela pediu horários ' || recorte
+          || COALESCE(': não há horário livre em ' || pulados, '') || '.');
+      ELSIF f_ini IS NOT NULL AND ag->>'motivo' = 'fora_do_prazo' THEN
+        -- Além do prazo máximo: a linha diz até quando dá para marcar, e a
+        -- lista vem da última semana dentro do prazo (os horários mais
+        -- próximos do que ela pediu)
         linhas := linhas || to_jsonb('Ela pediu horários ' || recorte || ': nenhum disponível ('
-          || sales_agent.fmt_motivo(ag->>'motivo') || ').');
+          || sales_agent.fmt_motivo(ag->>'motivo', dur) || '; o prazo vai até ' || to_char(ultimo, 'DD/MM') || ').');
+        ag2 := sales_agent.agenda_horarios(p_eventos, p_telefone, NULL, p_agora,
+                 jsonb_strip_nulls(jsonb_build_object('faixa', faixa, 'dia_semana', f_dow, 'a_partir', ultimo - 6)));
+        IF ag2->>'erro' IS NULL AND jsonb_array_length(ag2->'sugestoes') > 0 THEN
+          pedidos := ag2;
+        END IF;
+      ELSE
+        linhas := linhas || to_jsonb('Ela pediu horários ' || recorte || ': nenhum disponível'
+          || COALESCE(' (' || sales_agent.fmt_motivo(ag->>'motivo', dur) || ')', '') || '.');
       END IF;
     END IF;
+  END IF;
+
+  -- Sem lista do pedido: os próximos horários livres dentro da preferência.
+  -- Sem nenhum nela, a lista geral.
+  IF pedidos IS NULL AND COALESCE(h->>'resultado', '') <> 'livre'
+     AND agp->>'erro' IS NULL AND jsonb_array_length(agp->'sugestoes') > 0 THEN
+    pedidos := agp;
+  END IF;
+  IF pedidos IS NOT NULL THEN
+    pedidos := jsonb_build_object('texto', sales_agent.fmt_sugestoes(pedidos->'sugestoes'),
+                                  'sugestoes', pedidos->'sugestoes');
   END IF;
 
   -- Nome do perfil do WhatsApp do gênero que a terapeuta não atende, na
@@ -1415,6 +1978,9 @@ BEGIN
 
   RETURN sit || jsonb_build_object(
     'perfil_whatsapp_fora', COALESCE(wpp_fora, false),
+    -- Ela falou de quando pode nesta mensagem: a montagem do prompt oferece a
+    -- lista (falou_de_horarios)
+    'falou_de_horarios', sales_agent.falou_de_horarios(c, reg, sit->>'etapa', cabe),
     'linhas', linhas,
     'linhas_texto', (SELECT COALESCE(string_agg(l, E'\n' ORDER BY n), '') FROM jsonb_array_elements_text(linhas) WITH ORDINALITY AS t(l, n)),
     'registro', reg,
@@ -1425,12 +1991,102 @@ END;
 $function$
 ;
 
+-- Datas com hora citadas num texto (resposta da Giulia, prompt, resultado de
+-- ferramenta). A hora vale para a data se vier depois dela, até 101
+-- caracteres, sem outra data no meio (a mesma regra do bug #28): "29/10
+-- (quinta-feira) às 18h" e "22/10, estão disponíveis: 13h30, 18h". Não contam
+-- como horário: a hora antes da data; o fim de um intervalo ("das 18h às
+-- 20h" conta só 18h); duração ("dura 2 horas", "duração de 1h30"); e, sem
+-- "às", "das" ou "até" antes, a hora igual à duração da consulta da
+-- terapeuta ("2 horas" ou "2h" quando a consulta dura 2 horas). Ano: a
+-- próxima data com esse dia e mês (proxima_data).
+CREATE OR REPLACE FUNCTION sales_agent.horarios_no_texto(p_texto text, p_agora timestamp with time zone DEFAULT now())
+ RETURNS timestamp with time zone[]
+ LANGUAGE plpgsql
+ STABLE
+AS $function$
+DECLARE
+  tz constant text := 'America/Sao_Paulo';
+  -- Um pedaço é uma data (DD/MM, com ou sem ano) ou uma hora (18h, 18h30,
+  -- 18:30, 18 horas)
+  pedaco constant text :=
+       '(?<![0-9/])[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{2,4})?(?![0-9/])'
+    || '|(?<![0-9:/])[0-9]{1,2}(?:[hH](?:[0-9]{2})?(?![0-9])|:[0-9]{2}(?![0-9])|\s?[hH]oras?(?![A-Za-zÀ-ÿ]))';
+  letra  constant text := 'A-Za-zÀ-ÖØ-öø-ÿ';
+  txt    text := replace(COALESCE(p_texto, ''), chr(160), ' ');
+  hoje   date := (p_agora AT TIME ZONE tz)::date;
+  dur    integer;
+  pedacos text[];
+  entre   text[];
+  tok     text;
+  antes   text;
+  dia     date;
+  dist    integer := 0;      -- caracteres entre o fim da data e esta hora
+  ant_hora boolean := false; -- o pedaço anterior foi uma hora
+  w       text[];
+  pal1    text;              -- palavra logo antes da hora
+  pal2    text;              -- a palavra antes dessa
+  m       text[];
+  hh      integer;
+  mi      integer;
+  marca   boolean;           -- a hora vem logo depois de "às", "das" ou "até"
+  res     timestamptz[] := '{}';
+BEGIN
+  SELECT duracao_consulta_minutos INTO dur FROM sales_agent.business_config_runtime LIMIT 1;
+
+  -- Os pedaços, em ordem, e o texto entre eles (entre[i] vem antes de pedacos[i])
+  pedacos := ARRAY(SELECT x[1] FROM regexp_matches(txt, '(' || pedaco || ')', 'g') AS x);
+  entre   := regexp_split_to_array(txt, pedaco);
+
+  FOR i IN 1 .. COALESCE(cardinality(pedacos), 0) LOOP
+    tok   := pedacos[i];
+    antes := COALESCE(entre[i], '');
+    dist  := dist + length(antes);
+
+    IF strpos(tok, '/') > 0 THEN
+      -- Data: as horas seguintes valem para ela
+      dia := sales_agent.proxima_data(tok, hoje);
+      dist := 0;
+      ant_hora := false;
+      CONTINUE;
+    END IF;
+
+    -- Hora. Fim de intervalo ("18h às 20h", "18h-20h") na mesma linha: não
+    -- conta. Hora na linha de baixo ("- 14h", "- 18h") é item de lista: conta.
+    IF ant_hora AND antes ~ '^[ \t]*([àÀaA][sS]?|[aA][tT][éÉeE]|-|–)[ \t]*$' THEN
+      dist := dist + length(tok);
+      CONTINUE;
+    END IF;
+    ant_hora := true;
+
+    w := regexp_match(antes, '(?:([' || letra || ']+)[^' || letra || ']+)?([' || letra || ']+)[^' || letra || ']*$');
+    pal1  := w[2];
+    pal2  := w[1];
+    marca := COALESCE(pal1 ~ '^([àÀaA][sS]|[dD][aA][sS]|[aA][tT][éÉeE])$', false);
+    m  := regexp_match(tok, '^([0-9]{1,2})(?:[hH]([0-9]{2})?|:([0-9]{2})|\s?[hH]oras?)$');
+    hh := m[1]::integer;
+    mi := COALESCE(m[2], m[3], '0')::integer;
+
+    IF dia IS NOT NULL AND dist <= 101 AND hh <= 23 AND mi <= 59
+       -- duração: "dura 2 horas", "duração de 1h30", "leva 2h"
+       AND COALESCE(pal1 ~* '^(dura|leva)' OR pal2 ~* '^(dura|leva)', false) IS FALSE
+       -- sem "às", "das" ou "até", a hora igual à duração da consulta é a duração
+       AND (marca OR dur IS NULL OR hh * 60 + mi <> dur) THEN
+      res := res || ((dia + make_time(hh, mi, 0)) AT TIME ZONE tz);
+    END IF;
+    dist := dist + length(tok);
+  END LOOP;
+
+  RETURN ARRAY(SELECT DISTINCT x FROM unnest(res) AS x ORDER BY x);
+END;
+$function$
+;
+
 -- Grava o que a resposta enviada da Giulia mostrou à cliente. Chamada depois
 -- de o envio dar certo, só nas etapas antes do pagamento.
 -- Valores: o texto traz o valor da consulta (R$490,00, R$ 490,00 ou R$490).
--- Horários: o texto traz a data e a hora de uma das sugestões (15/10 às 14h).
--- A hora vale até 100 caracteres depois da data, sem outra data no meio:
--- "29/10 (quinta-feira) às 18h" e "22/10, estão disponíveis: 13h30, 18h".
+-- Horários: o texto traz a data e a hora de uma das sugestões, achadas pela
+-- horarios_no_texto (a mesma regra da conferir_resposta).
 CREATE OR REPLACE FUNCTION sales_agent.registrar_fatos_resposta(p_telefone text, p_wamid text, p_texto text, p_sugestoes jsonb, p_etapa text, p_agora timestamp with time zone DEFAULT now())
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1445,6 +2101,7 @@ DECLARE
   padrao   text;
   s        jsonb;
   t        timestamptz;
+  citados  timestamptz[];
   achou    jsonb := '[]'::jsonb;
   gravados text[] := '{}';
 BEGIN
@@ -1473,15 +2130,12 @@ BEGIN
     END IF;
   END IF;
 
+  -- Sugestões citadas no texto (data e hora), pela horarios_no_texto
+  citados := sales_agent.horarios_no_texto(p_texto, p_agora);
   FOR s IN SELECT x FROM jsonb_array_elements(COALESCE(p_sugestoes, '[]'::jsonb)) AS x LOOP
     t := (s->>'inicio')::timestamptz;
     CONTINUE WHEN t IS NULL;
-    padrao := '(^|[^0-9])0?' || to_char(t AT TIME ZONE tz, 'FMDD') || '/' || to_char(t AT TIME ZONE tz, 'MM')
-              || '(/[0-9]{2,4})?((?![0-9]{1,2}/[0-9]{1,2}).){0,100}[^0-9]0?' || to_char(t AT TIME ZONE tz, 'FMHH24')
-              || CASE WHEN to_char(t AT TIME ZONE tz, 'MI') = '00'
-                      THEN '(h(?![0-9])|:00|\s*horas?)'
-                      ELSE '(h' || to_char(t AT TIME ZONE tz, 'MI') || '|:' || to_char(t AT TIME ZONE tz, 'MI') || ')' END;
-    IF norm ~* padrao THEN
+    IF t = ANY (citados) THEN
       achou := achou || jsonb_build_array(s->'inicio');
     END IF;
   END LOOP;
@@ -1492,6 +2146,211 @@ BEGIN
   END IF;
 
   RETURN jsonb_build_object('gravados', to_jsonb(gravados));
+END;
+$function$
+;
+
+
+-- Conferência da resposta antes do envio — tarefa 3.18, fase D2 (23 e 27/11/2026).
+
+-- Ferramentas da Giulia, num lugar só, e se cada uma age (muda algo fora da
+-- conversa: cobrança, agenda, transferência). Usada pela nomes_internos_no_texto
+-- (nome de ferramenta não vai para a cliente) e pela ferramenta_age.
+-- Ao criar ou renomear uma ferramenta no n8n, mudar aqui também.
+CREATE OR REPLACE FUNCTION sales_agent.ferramentas_da_giulia()
+ RETURNS TABLE(nome text, age boolean)
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$
+  VALUES ('Agendar Consulta', true),
+         ('Consultar Agendamento', false),
+         ('Consultar Base de Conhecimento', false),
+         ('Gerar Cobrança', true),
+         ('Reagendar Consulta', true),
+         ('Transferir para Humano', true),
+         ('Verificar Horário', false),
+         ('Verificar Pagamento', false);
+$function$
+;
+
+-- Nome da ferramenta como está na ferramentas_da_giulia, a partir do nome que
+-- o n8n devolve: compara sem acento, espaço nem sublinhado
+-- ("Verificar_Horário" = "Verificar Horário"). NULL se não for conhecida.
+CREATE OR REPLACE FUNCTION sales_agent.ferramenta_conhecida(p_nome text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$
+  SELECT f.nome
+    FROM sales_agent.ferramentas_da_giulia() AS f
+   WHERE regexp_replace(lower(f.nome), '[^a-z0-9]', '', 'g') = regexp_replace(lower(p_nome), '[^a-z0-9]', '', 'g')
+      OR regexp_replace(translate(lower(f.nome), 'áàâãéêíóôõúç', 'aaaaeeiooouc'), '[^a-z0-9]', '', 'g')
+       = regexp_replace(translate(lower(p_nome), 'áàâãéêíóôõúç', 'aaaaeeiooouc'), '[^a-z0-9]', '', 'g')
+   LIMIT 1;
+$function$
+;
+
+-- A ferramenta usada age (muda algo fora da conversa)? Nome que não está na
+-- lista conta como ferramenta que age. Depois de ferramenta que age, a
+-- conferência não exige a lista de horários.
+CREATE OR REPLACE FUNCTION sales_agent.ferramenta_age(p_nome text)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$
+  SELECT COALESCE((
+    SELECT f.age
+      FROM sales_agent.ferramentas_da_giulia() AS f
+     WHERE f.nome = sales_agent.ferramenta_conhecida(p_nome)), true);
+$function$
+;
+
+-- Nomes internos que a resposta cita, como estão escritos:
+-- - palavra em maiúsculas com sublinhado (SITUACAO_DA_CLIENTE);
+-- - título do prompt que a Giulia recebeu: duas ou mais palavras seguidas em
+--   maiúsculas (ORDEM OBRIGATÓRIA, PERGUNTA CONVITE), e rótulo de uma letra e
+--   um número (C1). Os títulos saem do próprio prompt: quando o prompt muda, a
+--   conferência acompanha;
+-- - nome de ferramenta (ferramentas_da_giulia), com espaço ou sublinhado.
+CREATE OR REPLACE FUNCTION sales_agent.nomes_internos_no_texto(p_texto text, p_prompt text DEFAULT NULL::text)
+ RETURNS text[]
+ LANGUAGE sql
+ STABLE
+AS $function$
+  WITH t AS (
+    SELECT COALESCE(p_texto, '') AS txt, COALESCE(p_prompt, '') AS prompt
+  ),
+  titulos AS (
+    SELECT DISTINCT m[1] AS nome
+      FROM t, regexp_matches(t.prompt,
+             '(?<![A-Za-zÀ-ÿ0-9_])([A-ZÀÁÂÃÉÊÍÓÔÕÚÇ]{2,}(?: (?:[AEO] )?[A-ZÀÁÂÃÉÊÍÓÔÕÚÇ]{2,})+|[A-Z][0-9]{1,2})(?![A-Za-zÀ-ÿ0-9_])',
+             'g') AS m
+  ),
+  achados AS (
+    SELECT m[1] AS nome
+      FROM t, regexp_matches(t.txt, '([A-ZÀÁÂÃÉÊÍÓÔÕÚÇ][A-ZÀÁÂÃÉÊÍÓÔÕÚÇ0-9]*(?:_[A-ZÀÁÂÃÉÊÍÓÔÕÚÇ0-9]+)+)', 'g') AS m
+    UNION
+    SELECT ti.nome
+      FROM t, titulos AS ti
+     WHERE t.txt ~ ('(?<![A-Za-zÀ-ÿ0-9_])' || ti.nome || '(?![A-Za-zÀ-ÿ0-9_])')
+    UNION
+    SELECT f.nome
+      FROM t, sales_agent.ferramentas_da_giulia() AS f
+     WHERE t.txt ~ ('(?<![A-Za-zÀ-ÿ])' || replace(f.nome, ' ', '[ _]') || '(?![A-Za-zÀ-ÿ])')
+  )
+  SELECT COALESCE(array_agg(nome ORDER BY nome), '{}') FROM achados;
+$function$
+;
+
+-- Confere a resposta da Giulia antes do envio, grava a conferência e devolve o
+-- que fazer. Recebe o texto, o prompt que a Giulia recebeu, a lista de
+-- HORARIOS_DISPONIVEIS (as sugestões, {inicio, fmt}), se a cliente falou de
+-- horários nesta mensagem (falou_de_horarios da fatos_e_etapa) e os passos das
+-- ferramentas desta resposta (action.tool e observation, como o AI Agent do
+-- n8n devolve; na 2ª tentativa, os das duas). A 1ª reprovação refaz a
+-- resposta, menos depois de Transferir para Humano; na 2ª, só a lista não
+-- oferecida deixa enviar. Devolve acao, motivo_texto e transferiu.
+CREATE OR REPLACE FUNCTION sales_agent.conferir_resposta(p_telefone text, p_wamid text, p_execucao text, p_tentativa integer, p_texto text, p_prompt text, p_lista jsonb, p_falou_de_horarios boolean, p_ferramentas jsonb DEFAULT NULL::jsonb, p_agora timestamp with time zone DEFAULT now())
+ RETURNS jsonb
+ LANGUAGE plpgsql
+AS $function$
+DECLARE
+  passos     jsonb := CASE WHEN jsonb_typeof(p_ferramentas) = 'array' THEN p_ferramentas ELSE '[]'::jsonb END;
+  tentativa  integer := CASE WHEN p_tentativa = 2 THEN 2 ELSE 1 END;
+  usadas     text[];
+  agiram     text[];
+  devolvido  text;
+  nomes      text[];
+  citados    timestamptz[];
+  lista      timestamptz[];
+  conferidos timestamptz[];
+  fora       timestamptz[];
+  motivos    text[] := '{}';
+  frases     text[] := '{}';
+  aprovada   boolean;
+  acao       text;
+  transferiu boolean;
+  reg_id     bigint;
+BEGIN
+  -- Ferramentas usadas nesta resposta e o que devolveram
+  SELECT COALESCE(array_agg(DISTINCT x.n ORDER BY x.n), '{}') INTO usadas
+    FROM (SELECT COALESCE(s->'action'->>'tool', s->>'tool') AS n FROM jsonb_array_elements(passos) AS s) AS x
+   WHERE COALESCE(x.n, '') <> '';
+  agiram := ARRAY(SELECT u FROM unnest(usadas) AS u WHERE sales_agent.ferramenta_age(u) ORDER BY u);
+  transferiu := EXISTS (SELECT 1 FROM unnest(usadas) AS u WHERE sales_agent.ferramenta_conhecida(u) = 'Transferir para Humano');
+  SELECT string_agg(CASE jsonb_typeof(s->'observation') WHEN 'string' THEN s->>'observation' ELSE (s->'observation')::text END, E'\n')
+    INTO devolvido
+    FROM jsonb_array_elements(passos) AS s;
+
+  -- 1. Nome interno
+  nomes := sales_agent.nomes_internos_no_texto(p_texto, p_prompt);
+  IF cardinality(nomes) > 0 THEN
+    motivos := motivos || 'nome_interno'::text;
+    frases  := frases || ('citava nomes internos do sistema, que a cliente não pode ver (' || array_to_string(nomes, ', ') || ')');
+  END IF;
+
+  -- 2. Data com hora fora do que a Giulia recebeu: a lista, o prompt (horário
+  --    escolhido, pedido, consulta marcada, prazo do PIX) e o que as
+  --    ferramentas devolveram nesta resposta
+  citados := sales_agent.horarios_no_texto(p_texto, p_agora);
+  lista := ARRAY(SELECT (s->>'inicio')::timestamptz
+                   FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_lista) = 'array' THEN p_lista ELSE '[]'::jsonb END) AS s
+                  WHERE COALESCE(s->>'inicio', '') <> '');
+  conferidos := lista || sales_agent.horarios_no_texto(p_prompt, p_agora) || sales_agent.horarios_no_texto(devolvido, p_agora);
+  fora := ARRAY(SELECT c FROM unnest(citados) AS c WHERE c <> ALL (conferidos) ORDER BY c);
+  IF cardinality(fora) > 0 THEN
+    motivos := motivos || 'horario_fora_da_lista'::text;
+    frases  := frases || ('citava horários que não estão na lista de horários disponíveis nem foram conferidos ('
+      || (SELECT string_agg(sales_agent.fmt_data_hora(f), '; ' ORDER BY f) FROM unnest(fora) AS f) || ')');
+  END IF;
+
+  -- 3. A cliente falou de horários e a resposta não oferece nenhum da lista.
+  --    Não vale com lista vazia nem depois de ferramenta que age (a resposta
+  --    é sobre a cobrança, a agenda ou a transferência).
+  IF p_falou_de_horarios IS TRUE AND cardinality(lista) > 0 AND cardinality(agiram) = 0
+     AND NOT (citados && lista) THEN
+    motivos := motivos || 'lista_nao_oferecida'::text;
+    frases  := frases || 'não oferecia os horários da lista de horários disponíveis, e a cliente falou de horários'::text;
+  END IF;
+
+  aprovada := cardinality(motivos) = 0;
+  acao := CASE WHEN aprovada THEN 'enviar'
+               -- 1ª reprovação: sempre refaz, também depois de marcar, remarcar
+               -- ou gerar o PIX (o sistema recusa repetir a ação, e a memória
+               -- guarda o que a ferramenta fez). Menos depois de transferir: a
+               -- conversa já está com a terapeuta, e o aviso da nova tentativa,
+               -- gravado como mensagem humana depois da transferência, faria a
+               -- Contexto da Conversa não perceber quando o atendimento volta
+               -- para a Giulia.
+               WHEN tentativa = 1 AND NOT transferiu THEN 'refazer'
+               -- 2ª tentativa só sem a lista: não tem erro que a cliente veja,
+               -- e enviar é melhor do que fazer a cliente esperar
+               WHEN tentativa = 2 AND motivos = ARRAY['lista_nao_oferecida'::text] THEN 'enviar'
+               ELSE 'mensagem_padrao' END;
+
+  INSERT INTO sales_agent.conferencias_resposta (telefone, wamid, execucao, tentativa, aprovada, motivos, acao, detalhes, texto, criado_em)
+  VALUES (p_telefone, NULLIF(p_wamid, ''), NULLIF(p_execucao, ''), tentativa, aprovada, motivos, acao,
+          jsonb_strip_nulls(jsonb_build_object(
+            'nomes_internos',       CASE WHEN cardinality(nomes) > 0 THEN to_jsonb(nomes) END,
+            'horarios_fora',        CASE WHEN cardinality(fora) > 0 THEN to_jsonb(fora) END,
+            'ferramentas',          CASE WHEN cardinality(usadas) > 0 THEN to_jsonb(usadas) END,
+            'ferramentas_que_agem', CASE WHEN cardinality(agiram) > 0 THEN to_jsonb(agiram) END)),
+          CASE WHEN NOT aprovada THEN p_texto END,
+          p_agora)
+  RETURNING id INTO reg_id;
+
+  RETURN jsonb_build_object(
+    'aprovada',      aprovada,
+    'acao',          acao,
+    'motivos',       to_jsonb(motivos),
+    -- Para o aviso à Giulia ("...não foi enviada porque {motivo}.") e o alerta
+    'motivo_texto',  CASE WHEN NOT aprovada THEN array_to_string(frases, '; ') END,
+    'nomes_internos', to_jsonb(nomes),
+    'horarios_fora', (SELECT COALESCE(jsonb_agg(sales_agent.fmt_data_hora(f) ORDER BY f), '[]'::jsonb) FROM unnest(fora) AS f),
+    'ferramentas_que_agem', to_jsonb(agiram),
+    -- Para a Mensagem Padrão: depois de transferir, avisa a transferência
+    'transferiu',    transferiu,
+    'registro',      reg_id);
 END;
 $function$
 ;
@@ -1548,6 +2407,9 @@ BEGIN
       || COALESCE('horarios_de_atendimento: '
                   || sales_agent.fmt_horarios(cfg.organization_id) || E'\n', '')
       || COALESCE('observacoes_horarios: ' || cfg.observacoes_horarios || E'\n', '')
+      -- Antecedência mínima: para a Giulia responder quando a cliente perguntar.
+      -- Sem ela, a Giulia disse que não havia prazo mínimo (23/11, execução
+      -- 6978). As recusas de horário continuam sem o motivo (fmt_motivo).
       || 'antecedencia_minima_agendamento: '
          || cfg.antecedencia_minima_horas::text || ' horas' || E'\n'
       || 'duracao_consulta: ' || sales_agent.fmt_duracao(cfg.duracao_consulta_minutos)
@@ -1606,6 +2468,7 @@ ALTER TABLE sales_agent.app_config ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sales_agent.business_config ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sales_agent.cobranca_tipos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sales_agent.cobrancas ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sales_agent.conferencias_resposta ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sales_agent.fatos_conversa ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sales_agent.horarios_atendimento ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sales_agent.n8n_chat_histories ENABLE ROW LEVEL SECURITY;
@@ -1661,30 +2524,57 @@ COMMENT ON COLUMN sales_agent.horarios_atendimento.dia_semana IS '1=segunda ... 
 
 COMMENT ON FUNCTION sales_agent.faixas_de_inicio(date, jsonb, integer, timestamp with time zone[], timestamp with time zone[]) IS 'Horários em que uma consulta pode começar num dia: dentro dos blocos de atendimento e fora dos intervalos proibidos. Os intervalos proibidos são abertos (encostar não é conflito), então um vão do tamanho exato da consulta conta como livre. Usada pela agenda_horarios.';
 
-COMMENT ON FUNCTION sales_agent.agenda_horarios(jsonb, text, timestamp with time zone, timestamp with time zone, jsonb) IS 'Regras de horário da agenda num lugar só: expediente, antecedência mínima, prazo máximo e folga entre consultas. Recebe os eventos como o Google devolve e o telefone da cliente; as consultas dela não ocupam horário. Sem horário pedido, devolve até 3 sugestões nos 3 primeiros dias com vaga: no máximo 2 no mesmo dia, de períodos diferentes (periodos_do_dia); primeiro uma de cada período, depois horas diferentes das já escolhidas. Com p_filtro (periodo, dia_semana, data), só desse recorte; sem nenhuma, motivo diz por quê. Data pedida: só ela. Dia da semana pedido: a próxima ocorrência primeiro, completada pelas seguintes, sem pular nenhuma com vaga. Também devolve as consultas da cliente. Com horário pedido, diz se está livre ou o motivo da recusa. Não tem valores padrão próprios: usa os da business_config. Devolve só dados.';
+COMMENT ON FUNCTION sales_agent.agenda_horarios(jsonb, text, timestamp with time zone, timestamp with time zone, jsonb) IS 'Regras de horário da agenda num lugar só: expediente, antecedência mínima, prazo máximo e folga entre consultas. Recebe os eventos como o Google devolve e o telefone da cliente; as consultas dela não ocupam horário. Sem horário pedido, devolve até 3 sugestões nos 3 primeiros dias com vaga: no máximo 2 no mesmo dia, de períodos diferentes (periodos_do_dia); primeiro uma de cada período, depois horas diferentes das já escolhidas. Com p_filtro (faixa ou periodo, dia_semana, data, a_partir), só desse recorte; a faixa de horário (períodos, início mínimo, início antes ou depois de uma hora, término máximo) é conferida pela na_faixa; sem nenhuma, motivo diz por quê (faixa_curta quando a faixa não comporta a consulta). Data pedida: só ela. A partir de uma data: só dali em diante (data pedida vale mais). Dia da semana pedido: a próxima ocorrência primeiro, completada pelas seguintes, sem pular nenhuma com vaga. Também devolve as consultas da cliente. Com horário pedido, diz se está livre ou o motivo da recusa. Não tem valores padrão próprios: usa os da business_config. Devolve também ultimo_dia, o último dia do prazo de marcação (ultimo_dia_para_marcar). Devolve só dados.';
 
 COMMENT ON COLUMN sales_agent.business_config.validade_fatos_dias IS 'Por quantos dias um fato da conversa (decidiu, horário escolhido, valores informados...) ainda conduz a conversa. Mais velho que isso, a regra da etapa o ignora (o fato continua no registro). Padrão 30.';
 
 COMMENT ON TABLE sales_agent.fatos_conversa IS 'Registro dos fatos da conversa, por cliente (3.18). Cada fato é uma linha nova, com quem anotou e o código da mensagem; nada é alterado nem apagado pela Giulia. De cada tipo vale o mais recente. A etapa não é guardada: é calculada pela situacao_da_conversa.';
-COMMENT ON COLUMN sales_agent.fatos_conversa.tipo IS 'problema_contado, decidiu, horario_escolhido, fora_do_perfil, valores_informados, horarios_oferecidos (mudam a etapa) · conhece_trabalho, ja_fez_terapia, objecao, vai_pensar, origem_anuncio (métrica) · nome_informado (não muda a etapa; decide o perfil a confirmar). Fato de métrica nunca muda a etapa.';
+COMMENT ON COLUMN sales_agent.fatos_conversa.tipo IS 'problema_contado, decidiu, horario_escolhido, fora_do_perfil, valores_informados, horarios_oferecidos (mudam a etapa) · conhece_trabalho, ja_fez_terapia, objecao, vai_pensar, origem_anuncio (métrica) · nome_informado (não muda a etapa; decide o perfil a confirmar) · preferencia_horario (não muda a etapa; quando ela pode ou prefere, guardado inteiro a cada mudança; recorta a lista de horários). Fato de métrica nunca muda a etapa.';
 COMMENT ON COLUMN sales_agent.fatos_conversa.valor IS 'sim/nao, o tipo de objeção (preco, tempo, outra_pessoa, duvida_terapia, outra) ou, no nome informado, feminino/masculino/ambos.';
 COMMENT ON COLUMN sales_agent.fatos_conversa.horario IS 'Horário escolhido pela cliente. Só gravado depois de a agenda_horarios confirmar que estava livre.';
 COMMENT ON COLUMN sales_agent.fatos_conversa.valor_consulta IS 'Valor da consulta que a Giulia informou. O fato só vale enquanto for igual ao valor atual (preço sempre o atual).';
-COMMENT ON COLUMN sales_agent.fatos_conversa.detalhes IS 'origem_anuncio: identificadores do anúncio (ctwa_clid, source_id...). horarios_oferecidos: os horários encontrados na resposta.';
+COMMENT ON COLUMN sales_agent.fatos_conversa.detalhes IS 'origem_anuncio: identificadores do anúncio (ctwa_clid, source_id...). horarios_oferecidos: os horários encontrados na resposta. preferencia_horario: quando ela pode ou prefere, inteiro ({"faixa": {"periodos", "inicio_min", "inicio_antes", "inicio_depois", "termino_max"}, "a_partir": "AAAA-MM-DD"}; {} = nenhuma).';
 COMMENT ON COLUMN sales_agent.fatos_conversa.origem IS 'Quem anotou: classificador (antes da Giulia responder), sistema (depois do envio da resposta) ou meta (webhook).';
 COMMENT ON COLUMN sales_agent.fatos_conversa.wamid IS 'Código da mensagem do WhatsApp que gerou o fato. O texto não é copiado: o CRM o guarda pelo mesmo código.';
 
 COMMENT ON FUNCTION sales_agent.dia_iso(text) IS 'Nome do dia da semana para o número ISO (1 = segunda ... 7 = domingo). Usada para conferir o dia citado pela cliente com a data.';
-COMMENT ON FUNCTION sales_agent.registrar_fatos_mensagem(text, text, jsonb, jsonb, jsonb, timestamp with time zone) IS 'Grava o que o classificador achou na mensagem da cliente ("nada" não é gravado), inclusive o nome informado (feminino, masculino ou ambos). Horário pedido: confere o dia da semana com a data e a agenda_horarios; só vira fato se estiver livre. Origem do anúncio: guarda os identificadores do referral da Meta.';
-COMMENT ON FUNCTION sales_agent.situacao_da_conversa(text, jsonb, timestamp with time zone) IS 'Calcula a etapa (fora_do_perfil, agendada, pago_sem_consulta, aguardando_pagamento, fechamento, qualificacao, oferta, chegada — nesta ordem, a primeira que valer) e as linhas de fatos da SITUACAO_DA_CLIENTE, que só informam fatos. Um "vou pensar" ou uma objeção mais recente que a última decisão ou que o horário escolhido tira a cliente do Fechamento até ela decidir de novo. Devolve também valores_informados (o valor atual da consulta já foi informado nesta conversa), lido pela trava da cobrança. Devolve ainda perfil_a_confirmar: a terapeuta atende um gênero só (business_config.genero_atendido), o último nome de quem vai à consulta é do outro gênero ou serve para os dois e a conversa não confirmou que a consulta é para alguém no perfil (também lido pela trava da cobrança), e perfil_caso: "dois" quando o nome serve para os dois, "fora" quando é do gênero não atendido, pela caso_do_nome (lido pela montagem do prompt). Na etapa fora_do_perfil, uma linha informa que a conversa confirmou o perfil não atendido. Ignora fatos anteriores ao último sinal usado ou mais velhos que validade_fatos_dias. Não grava nada.';
-COMMENT ON FUNCTION sales_agent.fatos_e_etapa(text, text, jsonb, jsonb, jsonb, timestamp with time zone) IS 'Chamada única do n8n antes da Giulia responder: registrar_fatos_mensagem + situacao_da_conversa, mais a linha do horário pedido que não está livre ou cujo dia da semana não bate com a data (com a data desse dia da semana mais próxima da data dita), e a linha do período ou dia pedido. As linhas só informam fatos. Devolve horarios_pedidos (texto e sugestoes) quando há horários livres nesse recorte: no n8n, eles substituem as sugestões gerais. Devolve também perfil_whatsapp_fora: na primeira resposta, numa etapa da venda (chegada, qualificação, oferta ou fechamento), o nome do perfil do WhatsApp (classificador) é do gênero que a terapeuta não atende, pela caso_do_nome, o perfil não está a confirmar pelo nome informado e a mensagem não diz se a consulta é para alguém no perfil (lido pela montagem do prompt). Não grava o nome do perfil.';
-COMMENT ON FUNCTION sales_agent.registrar_fatos_resposta(text, text, text, jsonb, text, timestamp with time zone) IS 'Grava valores_informados e horarios_oferecidos a partir da resposta enviada da Giulia. Só nas etapas antes do pagamento. Chamada depois de o envio dar certo.';
+COMMENT ON FUNCTION sales_agent.registrar_fatos_mensagem(text, text, jsonb, jsonb, jsonb, timestamp with time zone) IS 'Grava o que o classificador achou na mensagem da cliente ("nada" não é gravado), inclusive o nome informado (feminino, masculino ou ambos). Quando ela pode ou prefere: a preferência anterior, atualizada pela preferencia_nova com o que ela disse nesta mensagem e os horários oferecidos por último, é gravada inteira quando muda (preferencia_horario). Horário pedido: confere o dia da semana com a data e a agenda_horarios; só vira fato se estiver livre. Origem do anúncio: guarda os identificadores do referral da Meta.';
+COMMENT ON FUNCTION sales_agent.situacao_da_conversa(text, jsonb, timestamp with time zone) IS 'Calcula a etapa (fora_do_perfil, agendada, pago_sem_consulta, aguardando_pagamento, fechamento, qualificacao, oferta, chegada — nesta ordem, a primeira que valer) e as linhas de fatos da SITUACAO_DA_CLIENTE, que só informam fatos. Um "vou pensar" ou uma objeção mais recente que a última decisão ou que o horário escolhido tira a cliente do Fechamento até ela decidir de novo. Devolve também valores_informados (o valor atual da consulta já foi informado nesta conversa), lido pela trava da cobrança. Devolve ainda perfil_a_confirmar: a terapeuta atende um gênero só (business_config.genero_atendido), o último nome de quem vai à consulta é do outro gênero ou serve para os dois e a conversa não confirmou que a consulta é para alguém no perfil (também lido pela trava da cobrança), e perfil_caso: "dois" quando o nome serve para os dois, "fora" quando é do gênero não atendido, pela caso_do_nome (lido pela montagem do prompt). Devolve também preferencia, quando ela pode ou prefere (a preferência de horário mais recente, com dita_em), lida pela fatos_e_etapa. Na etapa fora_do_perfil, uma linha informa que a conversa confirmou o perfil não atendido. Ignora fatos anteriores ao último sinal usado ou mais velhos que validade_fatos_dias (corte_dos_fatos). Não grava nada. Devolve também horario_escolhido (o horário escolhido vigente, o mesmo da linha, ou NULL), lido pela entrada interna para a Verificar Horário saber se a Giulia conferiu o horário que a cliente escolheu, e horarios_ja_oferecidos (a conversa já teve horários oferecidos, depois do corte), lido pela montagem do prompt na Oferta.';
+COMMENT ON FUNCTION sales_agent.fatos_e_etapa(text, text, jsonb, jsonb, jsonb, timestamp with time zone) IS 'Chamada única do n8n antes da Giulia responder: registrar_fatos_mensagem + situacao_da_conversa, mais a linha do horário pedido que não está livre ou cujo dia da semana não bate com a data (com a data desse dia da semana mais próxima da data dita), a linha de quando ela pode ou prefere (a preferência de horário da situacao_da_conversa, com a data em que foi atualizada e o aviso de que vale no lugar do que ela disse antes, a faixa por extenso pela fmt_faixa e, sem nenhum horário nela, o motivo, menos o da antecedência) e a linha do horário escolhido no Fechamento quando o que ela pode ou prefere mudou nesta mensagem (se o horário escolhido fica dentro), e a linha do que ela perguntou nesta mensagem (data, dia da semana, com as datas mais próximas desse dia que ficaram sem horário, ou a partir de além do prazo, que não fica guardado: a linha diz até quando dá para marcar e a lista vem da última semana dentro do prazo). Os horários saem da agenda_horarios dentro da preferência; o pedido sem vaga, ou nenhum pedido, leva aos próximos horários dentro da preferência; sem nenhum nela, a lista geral. As linhas só informam fatos. Devolve horarios_pedidos (texto e sugestoes) quando há horários livres nesse recorte: no n8n, eles substituem as sugestões gerais. Devolve também perfil_whatsapp_fora: na primeira resposta, numa etapa da venda (chegada, qualificação, oferta ou fechamento), o nome do perfil do WhatsApp (classificador) é do gênero que a terapeuta não atende, pela caso_do_nome, o perfil não está a confirmar pelo nome informado e a mensagem não diz se a consulta é para alguém no perfil (lido pela montagem do prompt). Não grava o nome do perfil. Devolve também falou_de_horarios (falou_de_horarios), lido pela montagem do prompt, com o horário escolhido dentro ou não de quando ela pode ou prefere (p_escolhido_cabe). A antecedência nunca vai como motivo: a cliente ouve só que não há horário.';
+COMMENT ON FUNCTION sales_agent.registrar_fatos_resposta(text, text, text, jsonb, text, timestamp with time zone) IS 'Grava valores_informados e horarios_oferecidos a partir da resposta enviada da Giulia. Só nas etapas antes do pagamento. Chamada depois de o envio dar certo. Os horários citados são achados pela horarios_no_texto, a mesma regra da conferir_resposta.';
 COMMENT ON FUNCTION sales_agent.periodos_do_dia() IS 'Períodos do dia (manha, tarde, noite) com início e fim, num lugar só. Usada pela agenda_horarios e pela fatos_e_etapa.';
 COMMENT ON FUNCTION sales_agent.proxima_data(text, date) IS 'Data escrita como DD/MM (com ou sem ano): a próxima com esse dia e mês, a partir de hoje. NULL se inválida. Usada pela registrar_fatos_mensagem e pela fatos_e_etapa.';
-COMMENT ON FUNCTION sales_agent.fmt_motivo(text) IS 'Motivo de um horário não estar disponível (antecedencia, fora_do_prazo, fora_do_expediente, sem_vaga, ocupado), por extenso, para o prompt.';
+COMMENT ON FUNCTION sales_agent.fmt_motivo(text, integer) IS 'Motivo de um horário não estar disponível (fora_do_prazo, fora_do_expediente, sem_vaga, faixa_curta com a duração da consulta, ocupado), por extenso, para o prompt. A antecedência não tem texto (NULL): a cliente ouve só que não há horário, sem o motivo; quem chama tira o parêntese.';
 COMMENT ON FUNCTION sales_agent.fmt_sugestoes(jsonb) IS 'Sugestões de horário (fmt) uma por linha, na ordem em que vieram, para HORARIOS_DISPONIVEIS. NULL se a lista estiver vazia. Usada pelo nó Calcular Horarios e pela fatos_e_etapa.';
 COMMENT ON COLUMN sales_agent.business_config.genero_atendido IS 'Gênero que a terapeuta atende: mulheres, homens ou todos. Com mulheres ou homens, o sistema confere o nome de quem vai à consulta: nome do outro gênero ou que serve para os dois deixa o perfil a confirmar, e a cobrança só sai depois da confirmação. Com todos (padrão), não há conferência pelo nome. O texto do perfil que a Giulia diz fica na base de conhecimento (perfil_atendido): ao mudar um, conferir o outro.';
 COMMENT ON FUNCTION sales_agent.caso_do_nome(text, text) IS 'Caso de um nome contra o gênero atendido pela terapeuta (business_config.genero_atendido): "fora" quando o nome é do gênero não atendido, "dois" quando serve para os dois, NULL nos outros casos. Usada pela situacao_da_conversa (nome informado) e pela fatos_e_etapa (nome do perfil do WhatsApp).';
+
+-- Fase D da 3.18 (28/10 a 27/11/2026): preferência de horário, montagem do
+-- prompt pela situação e conferência da resposta antes do envio.
+COMMENT ON FUNCTION sales_agent.hora_do_texto(text) IS 'Hora escrita pela cliente ou pelo classificador ("19:00", "19h", "19h30", "7"), lida num lugar só. NULL se não for uma hora. Usada pela registrar_fatos_mensagem e pela preferencia_nova.';
+COMMENT ON FUNCTION sales_agent.ultimo_dia_para_marcar(timestamp with time zone) IS 'Último dia em que se pode marcar: hoje mais o prazo máximo da terapeuta (janela_maxima_dias). Usada pela agenda_horarios, pela preferencia_nova e pela fatos_e_etapa.';
+COMMENT ON FUNCTION sales_agent.corte_dos_fatos(text, timestamp with time zone) IS 'Momento a partir do qual os fatos da conversa contam: o mais recente entre o último sinal usado da cliente e agora menos validade_fatos_dias. Usada pela situacao_da_conversa e pela registrar_fatos_mensagem.';
+COMMENT ON FUNCTION sales_agent.hora_no_expediente(time without time zone) IS 'Hora dita sem "da manhã" ou "da tarde/noite": de 1h a 11h59, se não cai no horário de atendimento da terapeuta e a mesma hora mais 12 cai, vale a de mais 12.';
+COMMENT ON FUNCTION sales_agent.na_faixa(time without time zone, jsonb, integer) IS 'Um início (hora local) cabe na faixa de horário? Faixa: periodos (periodos_do_dia), inicio_min, inicio_antes, inicio_depois e termino_max (HH:MM), todos opcionais; o término é o início mais a duração da consulta. Faixa nula: tudo cabe. Usada pela agenda_horarios.';
+COMMENT ON FUNCTION sales_agent.faixa_permite(integer, integer, jsonb, integer) IS 'Há algum início entre p_de e p_ate (minutos do dia; NULL = sem limite) que cabe na faixa, pelas regras da na_faixa? Usada pela agenda_horarios (motivo faixa_curta ou fora_do_expediente) e pela fmt_faixa.';
+COMMENT ON FUNCTION sales_agent.fmt_faixa(jsonb, integer) IS 'Faixa de horário por extenso, para a SITUACAO_DA_CLIENTE ("à noite (a partir das 18h)", "com término até as 17h (início até as 15h)"), com a duração da consulta da terapeuta.';
+COMMENT ON FUNCTION sales_agent.preferencia_nova(jsonb, jsonb, jsonb, timestamp with time zone) IS 'Quando ela pode ou prefere, atualizado pela classificação desta mensagem: faixa nova substitui a anterior inteira, "qualquer" limpa; mais cedo e mais tarde a partir dos horários oferecidos por último; data de início nova substitui, "qualquer" limpa, além do prazo não fica. Devolve a preferência inteira ({faixa, a_partir}). Não grava nada.';
+COMMENT ON FUNCTION sales_agent.falou_de_horarios(jsonb, jsonb, text, boolean) IS 'Nesta mensagem, a cliente falou de quando pode fazer a consulta? Lê o classificador e o registro desta mensagem (registrar_fatos_mensagem). Falso fora do perfil e quando ela pediu uma hora exata livre, com o dia da semana que não bate com a data, ou com erro na agenda. Verdadeiro quando a hora exata pedida não está livre e quando ela pediu horários (perguntou, pediu mais cedo ou mais tarde, um dia, a partir de uma data), em qualquer etapa. Quando ela só disse quando pode ou prefere (período, hora de início ou de término, "qualquer"), na Chegada, na Qualificação e na Oferta; no Fechamento, só sem horário escolhido ou quando o horário escolhido não fica dentro de quando ela pode ou prefere agora (p_escolhido_cabe, calculado pela fatos_e_etapa: NULL sem horário escolhido); se fica, é a confirmação do horário escolhido. Lida pela fatos_e_etapa, que a devolve em falou_de_horarios para a montagem do prompt.';
+
+COMMENT ON FUNCTION sales_agent.horarios_no_texto(text, timestamp with time zone) IS 'Datas com hora citadas num texto, em ordem e sem repetir. A hora vale para a data se vier depois dela, até 101 caracteres, sem outra data no meio. Não contam: hora antes da data, fim de intervalo (das 18h às 20h conta só 18h), duração (dura 2 horas, duração de 1h30) e, sem "às", "das" ou "até" antes, a hora igual à duração da consulta da terapeuta. Ano pela proxima_data. Usada pela registrar_fatos_resposta (horários oferecidos) e pela conferir_resposta.';
+COMMENT ON FUNCTION sales_agent.ferramentas_da_giulia() IS 'Ferramentas da Giulia no n8n e se cada uma age (muda algo fora da conversa: Agendar Consulta, Reagendar Consulta, Gerar Cobrança, Transferir para Humano). Usada pela nomes_internos_no_texto e pela ferramenta_age. Ao criar ou renomear uma ferramenta no n8n, mudar aqui também.';
+COMMENT ON FUNCTION sales_agent.ferramenta_conhecida(text) IS 'Nome da ferramenta como está na ferramentas_da_giulia, a partir do nome que o n8n devolve (com sublinhado, sem acento ou com o acento trocado). Compara sem acento, espaço nem sublinhado. NULL quando não é uma ferramenta conhecida. Usada pela ferramenta_age e pela conferir_resposta.';
+COMMENT ON FUNCTION sales_agent.ferramenta_age(text) IS 'A ferramenta usada age (muda algo fora da conversa)? Pela ferramentas_da_giulia, com o nome reconhecido pela ferramenta_conhecida. Nome desconhecido conta como ferramenta que age. Usada pela conferir_resposta: depois de ferramenta que age, a regra da lista não oferecida não vale (a resposta é sobre a cobrança, a agenda ou a transferência).';
+COMMENT ON FUNCTION sales_agent.nomes_internos_no_texto(text, text) IS 'Nomes internos que um texto cita, como estão escritos: palavra em maiúsculas com sublinhado (SITUACAO_DA_CLIENTE); título do prompt recebido (duas ou mais palavras seguidas em maiúsculas, como ORDEM OBRIGATÓRIA) e rótulo de uma letra e um número (C1), tirados do próprio prompt; nome de ferramenta (ferramentas_da_giulia), com espaço ou sublinhado. Usada pela conferir_resposta.';
+COMMENT ON FUNCTION sales_agent.conferir_resposta(text, text, text, integer, text, text, jsonb, boolean, jsonb, timestamp with time zone) IS 'Conferência da resposta da Giulia antes do envio (3.18, fase D2). Reprova: nome interno (nomes_internos_no_texto); data com hora que não está na lista, no prompt recebido nem no que as ferramentas devolveram nesta resposta, nas duas tentativas (horarios_no_texto); nenhum horário da lista quando a cliente falou de horários (não vale com lista vazia nem depois de ferramenta que age — ferramenta_age). Devolve acao: enviar (aprovada, ou 2ª tentativa reprovada só por não oferecer a lista); refazer (1ª reprovação, menos depois de Transferir para Humano); mensagem_padrao (2ª reprovação por nome interno ou horário fora, ou reprovação depois de transferir). Devolve também motivo_texto, para o aviso à Giulia e o alerta, e transferiu, para a Mensagem Padrão. Grava cada conferência em conferencias_resposta.';
+COMMENT ON TABLE sales_agent.conferencias_resposta IS 'Registro de cada conferência da resposta da Giulia antes do envio (3.18, fase D2), feita pela conferir_resposta. Para medir no piloto quantas respostas são barradas, por quê e quantas viram mensagem padrão.';
+COMMENT ON COLUMN sales_agent.conferencias_resposta.wamid IS 'Código da mensagem da cliente que a resposta atende. As duas tentativas da mesma resposta têm o mesmo código.';
+COMMENT ON COLUMN sales_agent.conferencias_resposta.execucao IS 'Número da execução do n8n.';
+COMMENT ON COLUMN sales_agent.conferencias_resposta.tentativa IS '1 = primeira resposta; 2 = a resposta refeita depois de uma reprovação.';
+COMMENT ON COLUMN sales_agent.conferencias_resposta.motivos IS 'Por que foi reprovada: nome_interno, horario_fora_da_lista, lista_nao_oferecida. Vazio = aprovada.';
+COMMENT ON COLUMN sales_agent.conferencias_resposta.acao IS 'enviar (aprovada, ou 2ª tentativa reprovada só porque não ofereceu a lista); refazer (1ª reprovação, menos depois de Transferir para Humano); mensagem_padrao (2ª reprovação por nome interno ou horário fora da lista, ou reprovação depois de transferir).';
+COMMENT ON COLUMN sales_agent.conferencias_resposta.detalhes IS 'nomes_internos e horarios_fora achados, ferramentas usadas e ferramentas_que_agem. Na 2ª tentativa, as ferramentas das duas tentativas.';
+COMMENT ON COLUMN sales_agent.conferencias_resposta.texto IS 'A resposta reprovada (para conferir alarme falso). Não foi enviada, exceto na 2ª tentativa reprovada só porque não ofereceu a lista (acao = enviar). Vazio quando aprovada: a resposta enviada fica no CRM.';
 
 
 -- 13. Permissões -----------------------------------------------------------------
@@ -1749,12 +2639,52 @@ REVOKE ALL ON FUNCTION sales_agent.periodos_do_dia() FROM PUBLIC, anon, authenti
 GRANT EXECUTE ON FUNCTION sales_agent.periodos_do_dia() TO sales_agent_api;
 REVOKE ALL ON FUNCTION sales_agent.proxima_data(text, date) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION sales_agent.proxima_data(text, date) TO sales_agent_api;
-REVOKE ALL ON FUNCTION sales_agent.fmt_motivo(text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION sales_agent.fmt_motivo(text) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.fmt_motivo(text, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.fmt_motivo(text, integer) TO sales_agent_api;
 REVOKE ALL ON FUNCTION sales_agent.fmt_sugestoes(jsonb) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION sales_agent.fmt_sugestoes(jsonb) TO sales_agent_api;
 REVOKE ALL ON FUNCTION sales_agent.caso_do_nome(text, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION sales_agent.caso_do_nome(text, text) TO sales_agent_api;
+
+-- Preferência de horário e montagem do prompt (3.18, fase D): só a Giulia executa
+REVOKE ALL ON FUNCTION sales_agent.hora_do_texto(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.hora_do_texto(text) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.ultimo_dia_para_marcar(timestamp with time zone) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.ultimo_dia_para_marcar(timestamp with time zone) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.corte_dos_fatos(text, timestamp with time zone) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.corte_dos_fatos(text, timestamp with time zone) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.hora_no_expediente(time without time zone) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.hora_no_expediente(time without time zone) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.na_faixa(time without time zone, jsonb, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.na_faixa(time without time zone, jsonb, integer) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.faixa_permite(integer, integer, jsonb, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.faixa_permite(integer, integer, jsonb, integer) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.fmt_faixa(jsonb, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.fmt_faixa(jsonb, integer) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.preferencia_nova(jsonb, jsonb, jsonb, timestamp with time zone) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.preferencia_nova(jsonb, jsonb, jsonb, timestamp with time zone) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.falou_de_horarios(jsonb, jsonb, text, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.falou_de_horarios(jsonb, jsonb, text, boolean) TO sales_agent_api;
+
+-- Conferência da resposta (3.18, fase D2): a Giulia lê e acrescenta o registro;
+-- não o altera nem apaga. Só ela executa as funções.
+REVOKE ALL ON sales_agent.conferencias_resposta FROM anon, authenticated;
+REVOKE ALL ON SEQUENCE sales_agent.conferencias_resposta_id_seq FROM anon, authenticated;
+GRANT SELECT, INSERT ON sales_agent.conferencias_resposta TO sales_agent_api;
+GRANT USAGE, SELECT ON SEQUENCE sales_agent.conferencias_resposta_id_seq TO sales_agent_api;
+
+REVOKE ALL ON FUNCTION sales_agent.horarios_no_texto(text, timestamp with time zone) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.horarios_no_texto(text, timestamp with time zone) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.ferramentas_da_giulia() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.ferramentas_da_giulia() TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.ferramenta_conhecida(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.ferramenta_conhecida(text) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.ferramenta_age(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.ferramenta_age(text) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.nomes_internos_no_texto(text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.nomes_internos_no_texto(text, text) TO sales_agent_api;
+REVOKE ALL ON FUNCTION sales_agent.conferir_resposta(text, text, text, integer, text, text, jsonb, boolean, jsonb, timestamp with time zone) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION sales_agent.conferir_resposta(text, text, text, integer, text, text, jsonb, boolean, jsonb, timestamp with time zone) TO sales_agent_api;
 
 -- Base de conhecimento: o n8n lê pela API REST com a chave service_role.
 -- anon e authenticated não recebem grant nesta tabela, de propósito.
