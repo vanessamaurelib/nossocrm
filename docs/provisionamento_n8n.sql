@@ -105,6 +105,15 @@
 --   Atualizado em 12/12/2026 (conferência da resposta): a conferir_resposta
 --   reprova a resposta vazia (motivo resposta_vazia; seção 4k recria a regra
 --   chk_conferencia_motivos com o motivo novo).
+--   Atualizado em 21/12/2026 (tarefa 3.19, horário reservado enquanto o PIX
+--   vale; migrations reserva, modalidade e modalidade_pix): cobrancas ganha
+--   reserva_inicio, reserva_evento_id e reserva_liberada_em (seção 4l); a
+--   agenda_horarios reconhece o evento de reserva (marca giulia_reserva) e
+--   devolve reservas, reservado e reservas_a_conferir; a situacao_da_conversa
+--   diz na linha do horário escolhido se ele está reservado e a modalidade (ou
+--   que falta perguntar, sem segurar o PIX), e devolve reserva, modalidade e
+--   pix_sem_reserva; fato modalidade na regra chk_fato_tipo_valor (seção 4f),
+--   gravado pela registrar_fatos_mensagem.
 --
 -- AO MUDAR A ESTRUTURA DA GIULIA
 --   Toda tabela, coluna, índice ou função nova no banco da Vanessa precisa
@@ -376,7 +385,8 @@ END $do$;
 
 -- 4f. Perfil atendido — tarefa 3.18 (21 e 22/10/2026) -----------------------------
 -- Regra de tipos e valores dos fatos da conversa, com o fato nome_informado e,
--- desde 28/10/2026, o fato preferencia_horario (quando ela pode ou prefere).
+-- desde 28/10/2026, o fato preferencia_horario (quando ela pode ou prefere) e,
+-- desde 21/12/2026, o fato modalidade (online ou presencial, tarefa 3.19).
 -- A lista de tipos e de valores permitidos fica só aqui: as funções tentam
 -- gravar e descartam o que esta regra recusar. Recriada a cada execução, para
 -- que o arquivo também atualize um banco montado com a versão anterior dele.
@@ -392,6 +402,7 @@ ALTER TABLE sales_agent.fatos_conversa ADD CONSTRAINT chk_fato_tipo_valor CHECK 
     OR ((tipo = 'origem_anuncio'::text) AND (detalhes IS NOT NULL))
     OR ((tipo = 'nome_informado'::text) AND (valor = ANY (ARRAY['feminino'::text, 'masculino'::text, 'ambos'::text])))
     OR ((tipo = 'preferencia_horario'::text) AND (detalhes IS NOT NULL))
+    OR ((tipo = 'modalidade'::text) AND (valor = ANY (ARRAY['online'::text, 'presencial'::text])))
   ));
 
 -- Gênero que a terapeuta atende. Padrão "todos": terapeuta nova começa sem
@@ -480,6 +491,16 @@ ALTER TABLE sales_agent.processed_messages
 
 ALTER TABLE sales_agent.conferencias_resposta DROP CONSTRAINT IF EXISTS chk_conferencia_motivos;
 ALTER TABLE sales_agent.conferencias_resposta ADD CONSTRAINT chk_conferencia_motivos CHECK ((motivos <@ ARRAY['resposta_vazia'::text, 'nome_interno'::text, 'horario_fora_da_lista'::text, 'lista_nao_oferecida'::text]));
+
+
+-- 4l. Horário reservado enquanto o PIX vale — tarefa 3.19 (21/12/2026) -------------
+-- A cobrança guarda o horário reservado com ela, o evento da reserva na agenda
+-- e quando a rotina diária apagou a reserva vencida e não paga.
+
+ALTER TABLE sales_agent.cobrancas
+  ADD COLUMN IF NOT EXISTS reserva_inicio timestamp with time zone,
+  ADD COLUMN IF NOT EXISTS reserva_evento_id text,
+  ADD COLUMN IF NOT EXISTS reserva_liberada_em timestamp with time zone;
 
 
 -- 5. Chaves estrangeiras ---------------------------------------------------------
@@ -1034,6 +1055,13 @@ DECLARE
 
   livre      boolean;
   motivo     text;
+  -- Reserva enquanto o PIX vale (3.19)
+  rv         record;
+  reservas   jsonb := '[]';
+  a_conferir jsonb := '[]';
+  pi_ev      timestamptz[];
+  pf_ev      timestamptz[];
+  reservado  boolean := false;
 BEGIN
   -- Sem valor padrão aqui: os padrões ficam nas colunas da business_config
   -- (ex.: antecedência de 24 h quando a terapeuta não preenche).
@@ -1102,6 +1130,56 @@ BEGIN
                     (ev->'end'->>'date')::date::timestamp AT TIME ZONE tz,
                     ini);
 
+    -- Reserva enquanto o PIX vale (3.19): evento com a marca giulia_reserva
+    -- (o pedido do banco). Vale com o PIX pendente e no prazo, ou pago e
+    -- ainda sem consulta marcada. A da própria cliente sai em "reservas" e
+    -- não ocupa o horário para ela; a de outra cliente ocupa. A que não vale
+    -- não ocupa; se o PIX dela ainda consta pendente e o evento cai no
+    -- horário pedido, o pedido vai em "reservas_a_conferir", para perguntar
+    -- ao banco antes de vender o horário. Pago e já usado: o evento é a
+    -- consulta. Marca sem cobrança: compromisso comum, ocupa para todas.
+    IF COALESCE(ev->'extendedProperties'->'private'->>'giulia_reserva', '') <> '' THEN
+      SELECT c.order_id, c.telefone, c.status, c.expira_em, c.usada_em, c.reserva_liberada_em
+        INTO rv
+        FROM sales_agent.cobrancas c
+       WHERE c.order_id = ev->'extendedProperties'->'private'->>'giulia_reserva';
+      IF NOT FOUND THEN
+        pi := pi || (ini - make_interval(mins => intervalo + duracao));
+        pf := pf || (fim + make_interval(mins => intervalo));
+        CONTINUE;
+      ELSIF rv.status = 'paga' AND rv.usada_em IS NOT NULL THEN
+        NULL;  -- já é a consulta: segue como qualquer evento da Giulia
+      ELSIF rv.reserva_liberada_em IS NULL
+            AND ((rv.status = 'pendente' AND rv.expira_em > p_agora)
+                 OR (rv.status = 'paga' AND rv.usada_em IS NULL)) THEN
+        IF rv.telefone = p_telefone THEN
+          IF ev->'start'->>'dateTime' IS NOT NULL THEN
+            reservas := reservas || jsonb_build_object(
+              'id',       ev->>'id',
+              'order_id', rv.order_id,
+              'inicio',   ini,
+              'fmt',      sales_agent.fmt_data_hora(ini),
+              'paga',     rv.status = 'paga',
+              'ate',      CASE WHEN rv.status = 'pendente' THEN rv.expira_em END,
+              'ate_fmt',  CASE WHEN rv.status = 'pendente' THEN sales_agent.fmt_data_hora(rv.expira_em) END);
+          END IF;
+          CONTINUE;
+        END IF;
+        pi := pi || (ini - make_interval(mins => intervalo + duracao));
+        pf := pf || (fim + make_interval(mins => intervalo));
+        CONTINUE;
+      ELSE
+        IF rv.status = 'pendente' AND rv.reserva_liberada_em IS NULL
+           AND rv.telefone IS DISTINCT FROM p_telefone AND p_inicio IS NOT NULL
+           AND p_inicio > ini - make_interval(mins => intervalo + duracao)
+           AND p_inicio < fim + make_interval(mins => intervalo)
+           AND NOT a_conferir @> to_jsonb(ARRAY[rv.order_id]) THEN
+          a_conferir := a_conferir || to_jsonb(rv.order_id);
+        END IF;
+        CONTINUE;
+      END IF;
+    END IF;
+
     IF ev->'extendedProperties'->'private'->>'giulia_telefone' = p_telefone THEN
       IF ev->'start'->>'dateTime' IS NOT NULL THEN
         consultas := consultas || jsonb_build_object(
@@ -1130,6 +1208,17 @@ BEGIN
   IF jsonb_array_length(blocos) = 0 THEN
     erro := COALESCE(erro, 'sem_expediente');
   END IF;
+
+  -- A reserva da própria cliente, uma vez (o mesmo evento pode vir de duas buscas)
+  SELECT COALESCE(jsonb_agg(u.r ORDER BY (u.r->>'inicio')::timestamptz), '[]'::jsonb)
+    INTO reservas
+    FROM (SELECT DISTINCT ON (r->>'id') r FROM jsonb_array_elements(reservas) AS r
+           ORDER BY r->>'id') AS u;
+
+  -- Só os compromissos, sem a antecedência: o horário que a própria cliente
+  -- reservou é conferido assim (3.19)
+  pi_ev := pi;
+  pf_ev := pf;
 
   -- Antecedência mínima: nada antes de agora + N horas
   pi := pi || ((hoje - 1)::timestamp AT TIME ZONE tz);
@@ -1239,7 +1328,19 @@ BEGIN
   -- Conferência do horário pedido, na ordem em que a Giulia explica a recusa
   IF p_inicio IS NOT NULL AND erro IS NULL THEN
     dia := (p_inicio AT TIME ZONE tz)::date;
-    IF p_inicio < minimo THEN
+    -- Horário que a própria cliente reservou com o PIX (3.19): a antecedência
+    -- e o prazo valeram no momento da reserva e não são conferidos de novo.
+    reservado := EXISTS (SELECT 1 FROM jsonb_array_elements(reservas) AS x
+                          WHERE (x->>'inicio')::timestamptz = p_inicio);
+    IF reservado THEN
+      IF NOT EXISTS (SELECT 1 FROM sales_agent.faixas_de_inicio(dia, blocos, duracao, '{}', '{}') x
+                      WHERE p_inicio BETWEEN x.inicio AND x.fim) THEN
+        motivo := 'fora_do_expediente';
+      ELSIF NOT EXISTS (SELECT 1 FROM sales_agent.faixas_de_inicio(dia, blocos, duracao, pi_ev, pf_ev) x
+                         WHERE p_inicio BETWEEN x.inicio AND x.fim) THEN
+        motivo := 'ocupado';
+      END IF;
+    ELSIF p_inicio < minimo THEN
       motivo := 'antecedencia';
     ELSIF p_inicio > limite THEN
       motivo := 'fora_do_prazo';
@@ -1257,6 +1358,12 @@ BEGIN
     'erro',       erro,
     'sugestoes',  sugestoes,
     'consultas',  consultas,
+    -- Reserva da própria cliente enquanto o PIX vale (3.19), se o horário
+    -- pedido é o que ela reservou e as reservas vencidas de outras clientes
+    -- no horário pedido com o PIX ainda pendente no banco
+    'reservas',   reservas,
+    'reservado',  reservado,
+    'reservas_a_conferir', a_conferir,
     'livre',      livre,
     'motivo',     motivo,
     'inicio_fmt', CASE WHEN p_inicio IS NOT NULL THEN sales_agent.fmt_data_hora(p_inicio) END,
@@ -1429,9 +1536,9 @@ DECLARE
 BEGIN
   hoje := (p_agora AT TIME ZONE tz)::date;
 
-  -- Campos de sim/não, objeção e nome informado. Quem decide o que é válido
+  -- Campos de sim/não, objeção, nome informado e modalidade (3.19). Quem decide o que é válido
   -- é a regra da tabela (chk_fato_tipo_valor): o que ela recusar é descartado.
-  FOREACH campo IN ARRAY ARRAY['problema_contado', 'decidiu', 'fora_do_perfil', 'conhece_trabalho', 'ja_fez_terapia', 'objecao', 'vai_pensar', 'nome_informado'] LOOP
+  FOREACH campo IN ARRAY ARRAY['problema_contado', 'decidiu', 'fora_do_perfil', 'conhece_trabalho', 'ja_fez_terapia', 'objecao', 'vai_pensar', 'nome_informado', 'modalidade'] LOOP
     v := lower(btrim(c->>campo));
     CONTINUE WHEN v IS NULL OR v = '' OR v = 'nada';
     BEGIN
@@ -1563,6 +1670,9 @@ DECLARE
   h_em         timestamptz;
   h_ok         boolean := false;
   h_livre      boolean;
+  h_ag         jsonb;
+  h_res        jsonb;
+  reserva      jsonb;
   obj          text;
   pensar_em    timestamptz;
   hesita_em    timestamptz;
@@ -1575,6 +1685,9 @@ DECLARE
   etapa        text;
   primeira     boolean;
   linhas       text[] := '{}';
+  ambas        boolean;
+  modal        text;
+  pix_sem_res  jsonb;
 BEGIN
   SELECT * INTO cfg FROM sales_agent.business_config_runtime LIMIT 1;
   valor_atual := cfg.consulta_total_centavos / 100.0;
@@ -1629,7 +1742,40 @@ BEGIN
    ORDER BY criado_em DESC, id DESC LIMIT 1;
   h_ok := h_ini IS NOT NULL AND h_ini > p_agora AND (nao_em IS NULL OR h_em > nao_em);
   IF h_ok THEN
-    h_livre := COALESCE((sales_agent.agenda_horarios(p_eventos, p_telefone, h_ini, p_agora)->>'livre')::boolean, false);
+    h_ag := sales_agent.agenda_horarios(p_eventos, p_telefone, h_ini, p_agora);
+    h_livre := COALESCE((h_ag->>'livre')::boolean, false);
+    -- A reserva do horário escolhido, se ele é o que ela reservou (3.19)
+    IF (h_ag->>'reservado')::boolean THEN
+      SELECT x INTO h_res FROM jsonb_array_elements(h_ag->'reservas') AS x
+       WHERE (x->>'inicio')::timestamptz = h_ini LIMIT 1;
+    END IF;
+  END IF;
+  -- A reserva vigente da cliente, em qualquer horário (3.19)
+  reserva := ag->'reservas'->0;
+  -- PIX pendente, no prazo, sem reserva (gerado antes de ela escolher o
+  -- horário): a entrada da mensagem cria a reserva quando ela escolhe (3.19)
+  IF reserva IS NULL THEN
+    SELECT jsonb_build_object('order_id', order_id, 'expira_em', expira_em,
+                              'ate_fmt', sales_agent.fmt_data_hora(expira_em))
+      INTO pix_sem_res
+      FROM sales_agent.cobrancas
+     WHERE telefone = p_telefone AND status = 'pendente' AND expira_em > p_agora
+       AND reserva_evento_id IS NULL
+     ORDER BY criada_em DESC
+     LIMIT 1;
+  END IF;
+
+  -- Modalidade (3.19, parte 5): a terapeuta atende as duas, vale a que a
+  -- cliente disse por último (fato modalidade); atende uma só, é essa.
+  ambas := cfg.atende_online IS TRUE AND cfg.atende_presencial IS TRUE;
+  IF ambas OR (cfg.atende_online IS NOT TRUE AND cfg.atende_presencial IS NOT TRUE) THEN
+    SELECT valor INTO modal FROM sales_agent.fatos_conversa
+     WHERE telefone = p_telefone AND tipo = 'modalidade' AND criado_em > corte
+     ORDER BY criado_em DESC, id DESC LIMIT 1;
+  ELSIF cfg.atende_online IS TRUE THEN
+    modal := 'online';
+  ELSE
+    modal := 'presencial';
   END IF;
 
   -- Hesitação depois do compromisso: "vou pensar" ou objeção mais recente que
@@ -1699,9 +1845,26 @@ BEGIN
                          || CASE WHEN valores_ok THEN 'já informados nesta conversa.' ELSE 'ainda não informados nesta conversa.' END);
   END IF;
 
+  -- Reservado ou não (3.19): o horário só fica reservado quando o PIX é gerado
   IF h_ok THEN
     linhas := linhas || ('Horário escolhido: ' || sales_agent.fmt_data_hora(h_ini)
-                         || CASE WHEN h_livre THEN ' — livre (conferido agora).' ELSE ' — não está mais livre (conferido agora).' END);
+                         || CASE WHEN h_res IS NOT NULL AND (h_res->>'paga')::boolean
+                                   THEN ' — reservado para ela (sinal pago).'
+                                 WHEN h_res IS NOT NULL
+                                   THEN ' — reservado para ela até ' || (h_res->>'ate_fmt') || '.'
+                                 WHEN NOT h_livre
+                                   THEN ' — não está mais livre (conferido agora).'
+                                 WHEN sinal_livre
+                                   THEN ' — livre (conferido agora).'
+                                 WHEN pix_prazo IS NULL
+                                   THEN ' — livre (conferido agora), ainda não reservado: fica reservado quando o PIX for gerado.'
+                                 ELSE ' — livre (conferido agora), ainda não reservado.' END
+                         -- Modalidade (3.19, parte 5): só quando a terapeuta atende as duas
+                         -- e o horário ainda vale para ela
+                         || CASE WHEN NOT ambas OR (h_res IS NULL AND NOT h_livre) THEN ''
+                                 WHEN modal IS NULL
+                                   THEN ' Modalidade ainda não escolhida: pergunte se ela prefere online ou presencial, sem segurar o PIX por isso (a modalidade não é necessária para gerar o PIX).'
+                                 ELSE ' Modalidade: ' || modal || '.' END);
   END IF;
 
   IF perfil_conf AND etapa IN ('chegada', 'qualificacao', 'oferta', 'fechamento') THEN
@@ -1745,6 +1908,13 @@ BEGIN
                             -- que a cliente escolheu. E se a conversa já teve horários
                             -- oferecidos, lido pela montagem do prompt na Oferta.
                             'horario_escolhido', CASE WHEN h_ok THEN h_ini END,
+                            -- A reserva vigente da cliente (3.19), lida pela entrada
+                            -- interna para mover a reserva quando ela troca de horário
+                            'reserva', reserva,
+                            -- PIX pendente sem reserva e a modalidade (3.19, parte 5),
+                            -- lidos pela entrada da mensagem e pela entrada interna
+                            'pix_sem_reserva', pix_sem_res,
+                            'modalidade', modal,
                             'horarios_ja_oferecidos', EXISTS (SELECT 1 FROM sales_agent.fatos_conversa
                                                                WHERE telefone = p_telefone AND tipo = 'horarios_oferecidos'
                                                                  AND criado_em > corte),
@@ -2615,6 +2785,9 @@ COMMENT ON FUNCTION sales_agent.fmt_data_hora(timestamp with time zone) IS 'Data
 COMMENT ON COLUMN sales_agent.cobrancas.status IS 'pendente → paga (registrar_pagamento) → estornada · pendente → expirada (marcar_expirada) · expirada → paga, se o banco confirmar o pagamento. Mudar a situação só pelas funções, que conferem a mudança permitida.';
 
 COMMENT ON COLUMN sales_agent.cobrancas.confirmado_por IS 'Quem confirmou o pagamento: cliente (conferido numa conversa — "paguei" ou novo pedido de PIX), aviso (aviso do banco) ou varredura. Mede no piloto quantas vezes o aviso do banco falhou.';
+COMMENT ON COLUMN sales_agent.cobrancas.reserva_inicio IS 'Horário reservado com este PIX (3.19). Vazio: PIX gerado sem horário escolhido.';
+COMMENT ON COLUMN sales_agent.cobrancas.reserva_evento_id IS 'Evento da reserva na agenda Google (marca giulia_reserva = order_id). Ao ser pago e agendado, o mesmo evento vira a consulta (3.19).';
+COMMENT ON COLUMN sales_agent.cobrancas.reserva_liberada_em IS 'Quando a rotina diária apagou da agenda a reserva vencida e não paga (3.19). Preenchida, a reserva não é tratada de novo.';
 
 COMMENT ON FUNCTION sales_agent.registrar_pagamento(text, timestamp with time zone, text, text) IS 'Marca a cobrança como paga, a partir de pendente ou expirada (se o banco diz que foi pago, o dinheiro entrou). Devolve o telefone e se algo mudou; já paga devolve mudou = false. Pedido inexistente não devolve linha.';
 
@@ -2624,7 +2797,7 @@ COMMENT ON COLUMN sales_agent.horarios_atendimento.dia_semana IS '1=segunda ... 
 
 COMMENT ON FUNCTION sales_agent.faixas_de_inicio(date, jsonb, integer, timestamp with time zone[], timestamp with time zone[]) IS 'Horários em que uma consulta pode começar num dia: dentro dos blocos de atendimento e fora dos intervalos proibidos. Os intervalos proibidos são abertos (encostar não é conflito), então um vão do tamanho exato da consulta conta como livre. Usada pela agenda_horarios.';
 
-COMMENT ON FUNCTION sales_agent.agenda_horarios(jsonb, text, timestamp with time zone, timestamp with time zone, jsonb) IS 'Regras de horário da agenda num lugar só: expediente, antecedência mínima, prazo máximo e folga entre consultas. Recebe os eventos como o Google devolve e o telefone da cliente; as consultas dela não ocupam horário. Sem horário pedido, devolve até 3 sugestões nos 3 primeiros dias com vaga: no máximo 2 no mesmo dia, de períodos diferentes (periodos_do_dia); primeiro uma de cada período, depois horas diferentes das já escolhidas. Com p_filtro (faixa ou periodo, dia_semana, data, a_partir), só desse recorte; a faixa de horário (períodos, início mínimo, início antes ou depois de uma hora, término máximo) é conferida pela na_faixa; sem nenhuma, motivo diz por quê (faixa_curta quando a faixa não comporta a consulta). Data pedida: só ela. A partir de uma data: só dali em diante (data pedida vale mais). Dia da semana pedido: a próxima ocorrência primeiro, completada pelas seguintes, sem pular nenhuma com vaga. Também devolve as consultas da cliente. Com horário pedido, diz se está livre ou o motivo da recusa. Não tem valores padrão próprios: usa os da business_config. Devolve também ultimo_dia, o último dia do prazo de marcação (ultimo_dia_para_marcar). Devolve só dados.';
+COMMENT ON FUNCTION sales_agent.agenda_horarios(jsonb, text, timestamp with time zone, timestamp with time zone, jsonb) IS 'Regras de horário da agenda num lugar só: expediente, antecedência mínima, prazo máximo e folga entre consultas. Recebe os eventos como o Google devolve e o telefone da cliente; as consultas dela não ocupam horário. Sem horário pedido, devolve até 3 sugestões nos 3 primeiros dias com vaga: no máximo 2 no mesmo dia, de períodos diferentes (periodos_do_dia); primeiro uma de cada período, depois horas diferentes das já escolhidas. Com p_filtro (faixa ou periodo, dia_semana, data, a_partir), só desse recorte; a faixa de horário (períodos, início mínimo, início antes ou depois de uma hora, término máximo) é conferida pela na_faixa; sem nenhuma, motivo diz por quê (faixa_curta quando a faixa não comporta a consulta). Data pedida: só ela. A partir de uma data: só dali em diante (data pedida vale mais). Dia da semana pedido: a próxima ocorrência primeiro, completada pelas seguintes, sem pular nenhuma com vaga. Também devolve as consultas da cliente. Com horário pedido, diz se está livre ou o motivo da recusa. Não tem valores padrão próprios: usa os da business_config. Devolve também ultimo_dia, o último dia do prazo de marcação (ultimo_dia_para_marcar). Devolve só dados. Reserva enquanto o PIX vale (3.19): evento com a marca giulia_reserva (o pedido do banco) vale com o PIX pendente e no prazo ou pago e ainda sem consulta marcada; a de outra cliente ocupa o horário, a da própria cliente sai em reservas (não é consulta e não ocupa para ela), e o horário que ela reservou não passa de novo pela antecedência nem pelo prazo (reservado = true). Reserva que não vale não ocupa; se o PIX dela ainda consta pendente e o evento cai no horário pedido, o pedido sai em reservas_a_conferir. Pago e já usado, o evento é a consulta. Marca sem cobrança: compromisso comum.';
 
 COMMENT ON COLUMN sales_agent.business_config.validade_fatos_dias IS 'Por quantos dias um fato da conversa (decidiu, horário escolhido, valores informados...) ainda conduz a conversa. Mais velho que isso, a regra da etapa o ignora (o fato continua no registro). Padrão 30.';
 
@@ -2638,8 +2811,8 @@ COMMENT ON COLUMN sales_agent.fatos_conversa.origem IS 'Quem anotou: classificad
 COMMENT ON COLUMN sales_agent.fatos_conversa.wamid IS 'Código da mensagem do WhatsApp que gerou o fato. O texto não é copiado: o CRM o guarda pelo mesmo código.';
 
 COMMENT ON FUNCTION sales_agent.dia_iso(text) IS 'Nome do dia da semana para o número ISO (1 = segunda ... 7 = domingo). Usada para conferir o dia citado pela cliente com a data.';
-COMMENT ON FUNCTION sales_agent.registrar_fatos_mensagem(text, text, jsonb, jsonb, jsonb, timestamp with time zone) IS 'Grava o que o classificador achou na mensagem da cliente ("nada" não é gravado), inclusive o nome informado (feminino, masculino ou ambos). Quando ela pode ou prefere: a preferência anterior, atualizada pela preferencia_nova com o que ela disse nesta mensagem e os horários oferecidos por último, é gravada inteira quando muda (preferencia_horario). Horário pedido: confere o dia da semana com a data e a agenda_horarios; só vira fato se estiver livre. Origem do anúncio: guarda os identificadores do referral da Meta.';
-COMMENT ON FUNCTION sales_agent.situacao_da_conversa(text, jsonb, timestamp with time zone) IS 'Calcula a etapa (fora_do_perfil, agendada, pago_sem_consulta, aguardando_pagamento, fechamento, qualificacao, oferta, chegada — nesta ordem, a primeira que valer) e as linhas de fatos da SITUACAO_DA_CLIENTE, que só informam fatos. Um "vou pensar" ou uma objeção mais recente que a última decisão ou que o horário escolhido tira a cliente do Fechamento até ela decidir de novo. Devolve também valores_informados (o valor atual da consulta já foi informado nesta conversa), lido pela trava da cobrança. Devolve ainda perfil_a_confirmar: a terapeuta atende um gênero só (business_config.genero_atendido), o último nome de quem vai à consulta é do outro gênero ou serve para os dois e a conversa não confirmou que a consulta é para alguém no perfil (também lido pela trava da cobrança), e perfil_caso: "dois" quando o nome serve para os dois, "fora" quando é do gênero não atendido, pela caso_do_nome (lido pela montagem do prompt). Devolve também preferencia, quando ela pode ou prefere (a preferência de horário mais recente, com dita_em), lida pela fatos_e_etapa. Na etapa fora_do_perfil, uma linha informa que a conversa confirmou o perfil não atendido. Ignora fatos anteriores ao último sinal usado ou mais velhos que validade_fatos_dias (corte_dos_fatos). Não grava nada. Devolve também horario_escolhido (o horário escolhido vigente, o mesmo da linha, ou NULL), lido pela entrada interna para a Verificar Horário saber se a Giulia conferiu o horário que a cliente escolheu, e horarios_ja_oferecidos (a conversa já teve horários oferecidos, depois do corte), lido pela montagem do prompt na Oferta.';
+COMMENT ON FUNCTION sales_agent.registrar_fatos_mensagem(text, text, jsonb, jsonb, jsonb, timestamp with time zone) IS 'Grava o que o classificador achou na mensagem da cliente ("nada" não é gravado), inclusive o nome informado (feminino, masculino ou ambos). Quando ela pode ou prefere: a preferência anterior, atualizada pela preferencia_nova com o que ela disse nesta mensagem e os horários oferecidos por último, é gravada inteira quando muda (preferencia_horario). Horário pedido: confere o dia da semana com a data e a agenda_horarios; só vira fato se estiver livre. Origem do anúncio: guarda os identificadores do referral da Meta. Modalidade (3.19): grava o fato modalidade (online ou presencial) quando a cliente diz qual quer.';
+COMMENT ON FUNCTION sales_agent.situacao_da_conversa(text, jsonb, timestamp with time zone) IS 'Calcula a etapa (fora_do_perfil, agendada, pago_sem_consulta, aguardando_pagamento, fechamento, qualificacao, oferta, chegada — nesta ordem, a primeira que valer) e as linhas de fatos da SITUACAO_DA_CLIENTE, que só informam fatos. Um "vou pensar" ou uma objeção mais recente que a última decisão ou que o horário escolhido tira a cliente do Fechamento até ela decidir de novo. Devolve também valores_informados (o valor atual da consulta já foi informado nesta conversa), lido pela trava da cobrança. Devolve ainda perfil_a_confirmar: a terapeuta atende um gênero só (business_config.genero_atendido), o último nome de quem vai à consulta é do outro gênero ou serve para os dois e a conversa não confirmou que a consulta é para alguém no perfil (também lido pela trava da cobrança), e perfil_caso: "dois" quando o nome serve para os dois, "fora" quando é do gênero não atendido, pela caso_do_nome (lido pela montagem do prompt). Devolve também preferencia, quando ela pode ou prefere (a preferência de horário mais recente, com dita_em), lida pela fatos_e_etapa. Na etapa fora_do_perfil, uma linha informa que a conversa confirmou o perfil não atendido. Ignora fatos anteriores ao último sinal usado ou mais velhos que validade_fatos_dias (corte_dos_fatos). Não grava nada. Devolve também horario_escolhido (o horário escolhido vigente, o mesmo da linha, ou NULL), lido pela entrada interna para a Verificar Horário saber se a Giulia conferiu o horário que a cliente escolheu, e horarios_ja_oferecidos (a conversa já teve horários oferecidos, depois do corte), lido pela montagem do prompt na Oferta. A linha do horário escolhido diz se ele está reservado para ela (3.19); devolve também reserva, a reserva vigente da cliente (agenda_horarios), lida pela entrada interna. Modalidade (3.19, parte 5): devolve modalidade (a terapeuta atende as duas: a última que a cliente disse; atende uma só: essa) e, quando a terapeuta atende as duas e o horário escolhido ainda vale, a linha do horário diz a modalidade ou que ainda falta perguntar. Devolve também pix_sem_reserva (PIX pendente no prazo, sem reserva, quando ela não tem reserva vigente), lido pela entrada da mensagem para criar a reserva quando ela escolhe o horário depois do PIX.';
 COMMENT ON FUNCTION sales_agent.fatos_e_etapa(text, text, jsonb, jsonb, jsonb, timestamp with time zone) IS 'Chamada única do n8n antes da Giulia responder: registrar_fatos_mensagem + situacao_da_conversa, mais a linha do horário pedido que não está livre ou cujo dia da semana não bate com a data (com a data desse dia da semana mais próxima da data dita), a linha de quando ela pode ou prefere (a preferência de horário da situacao_da_conversa, com a data em que foi atualizada e o aviso de que vale no lugar do que ela disse antes, a faixa por extenso pela fmt_faixa e, sem nenhum horário nela, o motivo, menos o da antecedência) e a linha do horário escolhido no Fechamento quando o que ela pode ou prefere mudou nesta mensagem (se o horário escolhido fica dentro), e a linha do que ela perguntou nesta mensagem (data, dia da semana, com as datas mais próximas desse dia que ficaram sem horário, ou a partir de além do prazo, que não fica guardado: a linha diz até quando dá para marcar e a lista vem da última semana dentro do prazo). Os horários saem da agenda_horarios dentro da preferência; o pedido sem vaga, ou nenhum pedido, leva aos próximos horários dentro da preferência; sem nenhum nela, a lista geral. As linhas só informam fatos. Devolve horarios_pedidos (texto e sugestoes) quando há horários livres nesse recorte: no n8n, eles substituem as sugestões gerais. Devolve também perfil_whatsapp_fora: na primeira resposta, numa etapa da venda (chegada, qualificação, oferta ou fechamento), o nome do perfil do WhatsApp (classificador) é do gênero que a terapeuta não atende, pela caso_do_nome, o perfil não está a confirmar pelo nome informado e a mensagem não diz se a consulta é para alguém no perfil (lido pela montagem do prompt). Não grava o nome do perfil. Devolve também falou_de_horarios (falou_de_horarios), lido pela montagem do prompt, com o horário escolhido dentro ou não de quando ela pode ou prefere (p_escolhido_cabe). A antecedência nunca vai como motivo: a cliente ouve só que não há horário.';
 COMMENT ON FUNCTION sales_agent.registrar_fatos_resposta(text, text, text, jsonb, text, timestamp with time zone) IS 'Grava valores_informados e horarios_oferecidos a partir da resposta enviada da Giulia. Só nas etapas antes do pagamento. Chamada depois de o envio dar certo. Os horários citados são achados pela horarios_no_texto, a mesma regra da conferir_resposta.';
 COMMENT ON FUNCTION sales_agent.periodos_do_dia() IS 'Períodos do dia (manha, tarde, noite) com início e fim, num lugar só. Usada pela agenda_horarios e pela fatos_e_etapa.';
