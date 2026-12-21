@@ -85,6 +85,26 @@
 --   funções horarios_no_texto, ferramentas_da_giulia, ferramenta_conhecida,
 --   ferramenta_age, nomes_internos_no_texto e conferir_resposta;
 --   registrar_fatos_resposta usa a horarios_no_texto).
+--   Atualizado em 08/12/2026 (tarefa 3.13): confirmação do agendamento montada
+--   pelo sistema (business_config.nome_exibicao, instrucoes_online e
+--   instrucoes_presencial, opcionais, com as regras chk_nome_exibicao,
+--   chk_instrucoes_online e chk_instrucoes_presencial, seção 4h); a view
+--   business_config_runtime traz no fim atende_online, atende_presencial,
+--   plataforma_online, endereco, observacao_endereco e os três campos novos.
+--   Atualizado em 09/12/2026 (tarefa 3.3, mapa dos alertas): destino dos
+--   alertas como configuração (business_config.telegram_chat_terapeuta e
+--   telegram_chat_operacao, opcionais, com as regras chk_telegram_chat_*,
+--   seção 4i); a view business_config_runtime traz os dois no fim e mais
+--   chat_alerta_terapeuta e prefixo_alerta_terapeuta (regra do chat vazio).
+--   Numa terapeuta nova, preencher telegram_chat_operacao com o chat da
+--   operação da Lunea.
+--   Atualizado em 10/12/2026 (tarefa 1.7, mídia sem texto): processed_messages
+--   ganha midia_tipo (tipo da mídia, como a Meta manda; seção 4j), gravada
+--   pelo "Guardar na Fila" e lida pelo "Juntar Mensagens" para saber se veio
+--   imagem ou documento enquanto a cliente aguarda o pagamento.
+--   Atualizado em 12/12/2026 (conferência da resposta): a conferir_resposta
+--   reprova a resposta vazia (motivo resposta_vazia; seção 4k recria a regra
+--   chk_conferencia_motivos com o motivo novo).
 --
 -- AO MUDAR A ESTRUTURA DA GIULIA
 --   Toda tabela, coluna, índice ou função nova no banco da Vanessa precisa
@@ -223,7 +243,7 @@ CREATE TABLE IF NOT EXISTS sales_agent.conferencias_resposta (
   criado_em timestamp with time zone DEFAULT now() NOT NULL,
   CONSTRAINT conferencias_resposta_pkey PRIMARY KEY (id),
   CONSTRAINT chk_conferencia_tentativa CHECK ((tentativa = ANY (ARRAY[1, 2]))),
-  CONSTRAINT chk_conferencia_motivos CHECK ((motivos <@ ARRAY['nome_interno'::text, 'horario_fora_da_lista'::text, 'lista_nao_oferecida'::text])),
+  CONSTRAINT chk_conferencia_motivos CHECK ((motivos <@ ARRAY['resposta_vazia'::text, 'nome_interno'::text, 'horario_fora_da_lista'::text, 'lista_nao_oferecida'::text])),
   CONSTRAINT chk_conferencia_acao CHECK ((acao = ANY (ARRAY['enviar'::text, 'refazer'::text, 'mensagem_padrao'::text]))),
   CONSTRAINT chk_conferencia_texto CHECK (((NOT aprovada) OR (texto IS NULL)))
 );
@@ -399,6 +419,67 @@ ALTER TABLE sales_agent.conferencias_resposta ADD CONSTRAINT chk_conferencia_res
   AND ((NOT aprovada) OR (acao = 'enviar'::text))
   AND ((acao <> 'enviar'::text) OR aprovada OR ((tentativa = 2) AND (motivos = ARRAY['lista_nao_oferecida'::text])))
 );
+
+
+-- 4h. Confirmação do agendamento — tarefa 3.13 (08/12/2026) -----------------------
+-- Quando a consulta é marcada, o sistema monta a confirmação com o nome da
+-- terapeuta, o local (endereço ou plataforma) e as instruções da modalidade.
+-- Os três campos são opcionais. Limites: o nome cabe numa frase; as instruções
+-- cabem com folga numa mensagem do WhatsApp (4.096 caracteres) com o resto.
+
+ALTER TABLE sales_agent.business_config
+  ADD COLUMN IF NOT EXISTS nome_exibicao text,
+  ADD COLUMN IF NOT EXISTS instrucoes_online text,
+  ADD COLUMN IF NOT EXISTS instrucoes_presencial text;
+
+DO $do$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_nome_exibicao' AND conrelid = 'sales_agent.business_config'::regclass) THEN
+    ALTER TABLE sales_agent.business_config ADD CONSTRAINT chk_nome_exibicao CHECK ((nome_exibicao IS NULL) OR (char_length(btrim(nome_exibicao)) BETWEEN 1 AND 80));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_instrucoes_online' AND conrelid = 'sales_agent.business_config'::regclass) THEN
+    ALTER TABLE sales_agent.business_config ADD CONSTRAINT chk_instrucoes_online CHECK ((instrucoes_online IS NULL) OR (char_length(btrim(instrucoes_online)) BETWEEN 1 AND 1500));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_instrucoes_presencial' AND conrelid = 'sales_agent.business_config'::regclass) THEN
+    ALTER TABLE sales_agent.business_config ADD CONSTRAINT chk_instrucoes_presencial CHECK ((instrucoes_presencial IS NULL) OR (char_length(btrim(instrucoes_presencial)) BETWEEN 1 AND 1500));
+  END IF;
+END $do$;
+
+
+-- 4i. Destino dos alertas — tarefa 3.3 (09/12/2026) --------------------------------
+-- Cada alerta vai para a terapeuta, para a operação ou para as duas, pelo
+-- Telegram (mesmo robô). Chat da terapeuta vazio: os alertas dela vão para a
+-- operação, marcados (regra na view, seção 9).
+
+ALTER TABLE sales_agent.business_config
+  ADD COLUMN IF NOT EXISTS telegram_chat_terapeuta text,
+  ADD COLUMN IF NOT EXISTS telegram_chat_operacao text;
+
+-- O chat do Telegram é um número (negativo para grupos).
+DO $do$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_telegram_chat_terapeuta' AND conrelid = 'sales_agent.business_config'::regclass) THEN
+    ALTER TABLE sales_agent.business_config ADD CONSTRAINT chk_telegram_chat_terapeuta CHECK ((telegram_chat_terapeuta IS NULL) OR (telegram_chat_terapeuta ~ '^-?[0-9]{1,20}$'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_telegram_chat_operacao' AND conrelid = 'sales_agent.business_config'::regclass) THEN
+    ALTER TABLE sales_agent.business_config ADD CONSTRAINT chk_telegram_chat_operacao CHECK ((telegram_chat_operacao IS NULL) OR (telegram_chat_operacao ~ '^-?[0-9]{1,20}$'));
+  END IF;
+END $do$;
+
+
+-- 4j. Tipo da mídia da mensagem — tarefa 1.7 (10/12/2026) ------------------------
+-- Imagem ou documento enquanto a cliente aguarda o pagamento conta como aviso
+-- de pagamento: o workflow confere no banco antes da Giulia.
+
+ALTER TABLE sales_agent.processed_messages
+  ADD COLUMN IF NOT EXISTS midia_tipo text;
+
+
+-- 4k. Resposta vazia na conferência (12/12/2026) ----------------------------------
+-- A conferir_resposta reprova a resposta sem nenhum texto (resposta_vazia).
+-- Recriada a cada execução, para que o arquivo também atualize um banco
+-- montado com a versão anterior dele.
+
+ALTER TABLE sales_agent.conferencias_resposta DROP CONSTRAINT IF EXISTS chk_conferencia_motivos;
+ALTER TABLE sales_agent.conferencias_resposta ADD CONSTRAINT chk_conferencia_motivos CHECK ((motivos <@ ARRAY['resposta_vazia'::text, 'nome_interno'::text, 'horario_fora_da_lista'::text, 'lista_nao_oferecida'::text]));
 
 
 -- 5. Chaves estrangeiras ---------------------------------------------------------
@@ -2282,6 +2363,13 @@ BEGIN
     INTO devolvido
     FROM jsonb_array_elements(passos) AS s;
 
+  -- 0. Resposta vazia (1.7, 12/12): sem nenhum texto para a cliente. O WhatsApp
+  --    recusa a mensagem vazia, e a cliente ficaria sem resposta.
+  IF COALESCE(p_texto, '') !~ '[^[:space:]]' THEN
+    motivos := motivos || 'resposta_vazia'::text;
+    frases  := frases || 'estava vazia, sem nenhum texto para a cliente'::text;
+  END IF;
+
   -- 1. Nome interno
   nomes := sales_agent.nomes_internos_no_texto(p_texto, p_prompt);
   IF cardinality(nomes) > 0 THEN
@@ -2455,7 +2543,19 @@ CREATE OR REPLACE VIEW sales_agent.business_config_runtime AS
     intervalo_nova_consulta_dias,
     validade_pix_horas,
     validade_fatos_dias,
-    genero_atendido
+    genero_atendido,
+    atende_online,
+    atende_presencial,
+    plataforma_online,
+    endereco,
+    observacao_endereco,
+    nome_exibicao,
+    instrucoes_online,
+    instrucoes_presencial,
+    telegram_chat_terapeuta,
+    telegram_chat_operacao,
+    COALESCE(telegram_chat_terapeuta, telegram_chat_operacao) AS chat_alerta_terapeuta,
+    CASE WHEN telegram_chat_terapeuta IS NULL THEN '(para a terapeuta) '::text ELSE ''::text END AS prefixo_alerta_terapeuta
    FROM sales_agent.business_config c;
 
 CREATE OR REPLACE TRIGGER trg_touch_business_config BEFORE UPDATE ON sales_agent.business_config FOR EACH ROW EXECUTE FUNCTION sales_agent.touch_business_config();
@@ -2547,6 +2647,18 @@ COMMENT ON FUNCTION sales_agent.proxima_data(text, date) IS 'Data escrita como D
 COMMENT ON FUNCTION sales_agent.fmt_motivo(text, integer) IS 'Motivo de um horário não estar disponível (fora_do_prazo, fora_do_expediente, sem_vaga, faixa_curta com a duração da consulta, ocupado), por extenso, para o prompt. A antecedência não tem texto (NULL): a cliente ouve só que não há horário, sem o motivo; quem chama tira o parêntese.';
 COMMENT ON FUNCTION sales_agent.fmt_sugestoes(jsonb) IS 'Sugestões de horário (fmt) uma por linha, na ordem em que vieram, para HORARIOS_DISPONIVEIS. NULL se a lista estiver vazia. Usada pelo nó Calcular Horarios e pela fatos_e_etapa.';
 COMMENT ON COLUMN sales_agent.business_config.genero_atendido IS 'Gênero que a terapeuta atende: mulheres, homens ou todos. Com mulheres ou homens, o sistema confere o nome de quem vai à consulta: nome do outro gênero ou que serve para os dois deixa o perfil a confirmar, e a cobrança só sai depois da confirmação. Com todos (padrão), não há conferência pelo nome. O texto do perfil que a Giulia diz fica na base de conhecimento (perfil_atendido): ao mudar um, conferir o outro.';
+
+COMMENT ON COLUMN sales_agent.business_config.nome_exibicao IS 'Nome da terapeuta que a cliente vê nas mensagens do sistema (ex.: confirmação do agendamento, 3.13). Vazio: "a terapeuta".';
+
+COMMENT ON COLUMN sales_agent.business_config.instrucoes_online IS 'Instruções para a consulta online, enviadas na confirmação do agendamento quando a cliente escolhe online (3.13). Opcional.';
+
+COMMENT ON COLUMN sales_agent.business_config.instrucoes_presencial IS 'Instruções para a consulta presencial, enviadas na confirmação do agendamento quando a cliente escolhe presencial (3.13). Opcional.';
+
+COMMENT ON COLUMN sales_agent.business_config.telegram_chat_terapeuta IS 'Chat do Telegram em que a terapeuta recebe os alertas dela (mapa dos alertas, 3.3). Vazio: os alertas dela vão para o chat da operação, marcados "(para a terapeuta)". Para descobrir: ela manda uma mensagem ao robô uma vez.';
+
+COMMENT ON COLUMN sales_agent.business_config.telegram_chat_operacao IS 'Chat do Telegram da operação da Lunea, que recebe os alertas técnicos (mapa dos alertas, 3.3). Mesmo robô da terapeuta.';
+
+COMMENT ON COLUMN sales_agent.processed_messages.midia_tipo IS 'Tipo da mídia da mensagem, como a Meta manda (image, document, audio, video, sticker, location, contacts...). Vazio em texto. Usado pela 1.7: imagem ou documento enquanto a cliente aguarda pagamento leva à conferência no banco.';
 COMMENT ON FUNCTION sales_agent.caso_do_nome(text, text) IS 'Caso de um nome contra o gênero atendido pela terapeuta (business_config.genero_atendido): "fora" quando o nome é do gênero não atendido, "dois" quando serve para os dois, NULL nos outros casos. Usada pela situacao_da_conversa (nome informado) e pela fatos_e_etapa (nome do perfil do WhatsApp).';
 
 -- Fase D da 3.18 (28/10 a 27/11/2026): preferência de horário, montagem do
@@ -2566,13 +2678,13 @@ COMMENT ON FUNCTION sales_agent.ferramentas_da_giulia() IS 'Ferramentas da Giuli
 COMMENT ON FUNCTION sales_agent.ferramenta_conhecida(text) IS 'Nome da ferramenta como está na ferramentas_da_giulia, a partir do nome que o n8n devolve (com sublinhado, sem acento ou com o acento trocado). Compara sem acento, espaço nem sublinhado. NULL quando não é uma ferramenta conhecida. Usada pela ferramenta_age e pela conferir_resposta.';
 COMMENT ON FUNCTION sales_agent.ferramenta_age(text) IS 'A ferramenta usada age (muda algo fora da conversa)? Pela ferramentas_da_giulia, com o nome reconhecido pela ferramenta_conhecida. Nome desconhecido conta como ferramenta que age. Usada pela conferir_resposta: depois de ferramenta que age, a regra da lista não oferecida não vale (a resposta é sobre a cobrança, a agenda ou a transferência).';
 COMMENT ON FUNCTION sales_agent.nomes_internos_no_texto(text, text) IS 'Nomes internos que um texto cita, como estão escritos: palavra em maiúsculas com sublinhado (SITUACAO_DA_CLIENTE); título do prompt recebido (duas ou mais palavras seguidas em maiúsculas, como ORDEM OBRIGATÓRIA) e rótulo de uma letra e um número (C1), tirados do próprio prompt; nome de ferramenta (ferramentas_da_giulia), com espaço ou sublinhado. Usada pela conferir_resposta.';
-COMMENT ON FUNCTION sales_agent.conferir_resposta(text, text, text, integer, text, text, jsonb, boolean, jsonb, timestamp with time zone) IS 'Conferência da resposta da Giulia antes do envio (3.18, fase D2). Reprova: nome interno (nomes_internos_no_texto); data com hora que não está na lista, no prompt recebido nem no que as ferramentas devolveram nesta resposta, nas duas tentativas (horarios_no_texto); nenhum horário da lista quando a cliente falou de horários (não vale com lista vazia nem depois de ferramenta que age — ferramenta_age). Devolve acao: enviar (aprovada, ou 2ª tentativa reprovada só por não oferecer a lista); refazer (1ª reprovação, menos depois de Transferir para Humano); mensagem_padrao (2ª reprovação por nome interno ou horário fora, ou reprovação depois de transferir). Devolve também motivo_texto, para o aviso à Giulia e o alerta, e transferiu, para a Mensagem Padrão. Grava cada conferência em conferencias_resposta.';
+COMMENT ON FUNCTION sales_agent.conferir_resposta(text, text, text, integer, text, text, jsonb, boolean, jsonb, timestamp with time zone) IS 'Conferência da resposta da Giulia antes do envio (3.18, fase D2). Reprova: resposta vazia (sem nenhum texto para a cliente, 12/12); nome interno (nomes_internos_no_texto); data com hora que não está na lista, no prompt recebido nem no que as ferramentas devolveram nesta resposta, nas duas tentativas (horarios_no_texto); nenhum horário da lista quando a cliente falou de horários (não vale com lista vazia nem depois de ferramenta que age — ferramenta_age). Devolve acao: enviar (aprovada, ou 2ª tentativa reprovada só por não oferecer a lista); refazer (1ª reprovação, menos depois de Transferir para Humano); mensagem_padrao (2ª reprovação por resposta vazia, nome interno ou horário fora, ou reprovação depois de transferir). Devolve também motivo_texto, para o aviso à Giulia e o alerta, e transferiu, para a Mensagem Padrão. Grava cada conferência em conferencias_resposta.';
 COMMENT ON TABLE sales_agent.conferencias_resposta IS 'Registro de cada conferência da resposta da Giulia antes do envio (3.18, fase D2), feita pela conferir_resposta. Para medir no piloto quantas respostas são barradas, por quê e quantas viram mensagem padrão.';
 COMMENT ON COLUMN sales_agent.conferencias_resposta.wamid IS 'Código da mensagem da cliente que a resposta atende. As duas tentativas da mesma resposta têm o mesmo código.';
 COMMENT ON COLUMN sales_agent.conferencias_resposta.execucao IS 'Número da execução do n8n.';
 COMMENT ON COLUMN sales_agent.conferencias_resposta.tentativa IS '1 = primeira resposta; 2 = a resposta refeita depois de uma reprovação.';
-COMMENT ON COLUMN sales_agent.conferencias_resposta.motivos IS 'Por que foi reprovada: nome_interno, horario_fora_da_lista, lista_nao_oferecida. Vazio = aprovada.';
-COMMENT ON COLUMN sales_agent.conferencias_resposta.acao IS 'enviar (aprovada, ou 2ª tentativa reprovada só porque não ofereceu a lista); refazer (1ª reprovação, menos depois de Transferir para Humano); mensagem_padrao (2ª reprovação por nome interno ou horário fora da lista, ou reprovação depois de transferir).';
+COMMENT ON COLUMN sales_agent.conferencias_resposta.motivos IS 'Por que foi reprovada: resposta_vazia, nome_interno, horario_fora_da_lista, lista_nao_oferecida. Vazio = aprovada.';
+COMMENT ON COLUMN sales_agent.conferencias_resposta.acao IS 'enviar (aprovada, ou 2ª tentativa reprovada só porque não ofereceu a lista); refazer (1ª reprovação, menos depois de Transferir para Humano); mensagem_padrao (2ª reprovação por resposta vazia, nome interno ou horário fora da lista, ou reprovação depois de transferir).';
 COMMENT ON COLUMN sales_agent.conferencias_resposta.detalhes IS 'nomes_internos e horarios_fora achados, ferramentas usadas e ferramentas_que_agem. Na 2ª tentativa, as ferramentas das duas tentativas.';
 COMMENT ON COLUMN sales_agent.conferencias_resposta.texto IS 'A resposta reprovada (para conferir alarme falso). Não foi enviada, exceto na 2ª tentativa reprovada só porque não ofereceu a lista (acao = enviar). Vazio quando aprovada: a resposta enviada fica no CRM.';
 
