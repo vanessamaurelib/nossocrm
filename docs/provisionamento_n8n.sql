@@ -114,6 +114,17 @@
 --   que falta perguntar, sem segurar o PIX), e devolve reserva, modalidade e
 --   pix_sem_reserva; fato modalidade na regra chk_fato_tipo_valor (seção 4f),
 --   gravado pela registrar_fatos_mensagem.
+--   Atualizado em 22/12/2026 (script de vendas; migrations ja_conhece,
+--   ja_conhece_uma_pergunta e script_de_vendas): a situacao_da_conversa limita
+--   as perguntas antes da oferta (no máximo duas; uma para quem quer marcar;
+--   nenhuma para quem quer marcar e já conhece o trabalho ou já contou o
+--   problema) e devolve oferta_direta e ja_conhece. As respostas da Giulia são
+--   contadas pelo histórico e pela conferencias_resposta, o menor dos dois.
+--   Numa terapeuta nova, preencher também: business_config.nome_exibicao e
+--   descricao_consulta_inicial (o que ela leva da consulta), e na
+--   knowledge_base_text os textos das categorias "apresentacao" e "prova" (a
+--   frase com a experiência dela, dita na oferta; sem ela, a oferta sai sem a
+--   frase). Nada disso fica no prompt.
 --
 -- AO MUDAR A ESTRUTURA DA GIULIA
 --   Toda tabela, coluna, índice ou função nova no banco da Vanessa precisa
@@ -1661,6 +1672,7 @@ DECLARE
   fora         text;
   oferta_em    timestamptz;
   problema_em  timestamptz;
+  problema_1   timestamptz;
   valores_ok   boolean;
   dec_valor    text;
   dec_em       timestamptz;
@@ -1688,6 +1700,9 @@ DECLARE
   ambas        boolean;
   modal        text;
   pix_sem_res  jsonb;
+  conhece      text;
+  direta       boolean := false;
+  respostas    integer;
 BEGIN
   SELECT * INTO cfg FROM sales_agent.business_config_runtime LIMIT 1;
   valor_atual := cfg.consulta_total_centavos / 100.0;
@@ -1722,7 +1737,7 @@ BEGIN
   SELECT max(criado_em) INTO oferta_em FROM sales_agent.fatos_conversa
    WHERE telefone = p_telefone AND criado_em > corte
      AND ((tipo = 'valores_informados' AND valor_consulta = valor_atual) OR tipo = 'horarios_oferecidos');
-  SELECT max(criado_em) INTO problema_em FROM sales_agent.fatos_conversa
+  SELECT max(criado_em), min(criado_em) INTO problema_em, problema_1 FROM sales_agent.fatos_conversa
    WHERE telefone = p_telefone AND tipo = 'problema_contado' AND criado_em > corte;
 
   SELECT valor, criado_em INTO dec_valor, dec_em FROM sales_agent.fatos_conversa
@@ -1735,6 +1750,39 @@ BEGIN
                              WHERE telefone = p_telefone AND criado_em > corte AND criado_em < dec_em
                                AND ((tipo = 'valores_informados' AND valor_consulta = valor_atual) OR tipo = 'horarios_oferecidos'));
   END IF;
+
+  -- Quantas vezes a Giulia já respondeu nesta conversa: cada resposta traz no
+  -- máximo uma pergunta, então é também o limite de perguntas antes da oferta.
+  -- O histórico não tem data, e o registro das conferências não some quando o
+  -- histórico é apagado: vale o menor dos dois (falas da terapeuta e chamadas
+  -- de ferramenta não contam; as duas tentativas da mesma resposta são uma).
+  respostas := LEAST(
+    (SELECT count(*) FROM sales_agent.n8n_chat_histories
+      WHERE session_id = p_telefone
+        AND message->>'type' = 'ai'
+        AND jsonb_typeof(message->'content') = 'string'
+        AND message->>'content' <> ''
+        AND COALESCE(message->'additional_kwargs'->>'sender', '') <> 'therapist'),
+    (SELECT count(DISTINCT COALESCE(wamid, execucao, id::text)) FROM sales_agent.conferencias_resposta
+      WHERE telefone = p_telefone AND acao <> 'refazer'
+        AND criado_em > corte AND criado_em < p_agora));
+
+  -- Oferta direta (sem mais perguntas de qualificação), quando vale uma:
+  -- · ela quer marcar e já conhece o trabalho, já contou o problema ou já
+  --   recebeu uma resposta (a única pergunta de quem quer marcar);
+  -- · contou o problema numa mensagem anterior: já recebeu a pergunta seguinte
+  --   (o fato desta mensagem tem criado_em = p_agora e ainda qualifica);
+  -- · contou o problema e já tinha recebido valores ou horários;
+  -- · a Giulia já respondeu duas vezes: no máximo duas perguntas.
+  -- Só conhecer o trabalho não basta.
+  SELECT valor INTO conhece FROM sales_agent.fatos_conversa
+   WHERE telefone = p_telefone AND tipo = 'conhece_trabalho' AND criado_em > corte
+   ORDER BY criado_em DESC, id DESC LIMIT 1;
+  direta := respostas >= 2
+            OR (dec_valor IS NOT DISTINCT FROM 'sim'
+                AND (conhece IS NOT DISTINCT FROM 'sim' OR problema_em IS NOT NULL OR respostas >= 1))
+            OR COALESCE(problema_1 < p_agora, false)
+            OR (problema_em IS NOT NULL AND oferta_em IS NOT NULL);
 
   -- Horário escolhido: o mais recente, ainda no futuro e sem desistência depois
   SELECT horario, criado_em INTO h_ini, h_em FROM sales_agent.fatos_conversa
@@ -1815,6 +1863,8 @@ BEGIN
     etapa := 'aguardando_pagamento';
   ELSIF (h_ok OR (dec_valor = 'sim' AND oferta_antes)) AND hesitou IS NOT TRUE THEN
     etapa := 'fechamento';
+  ELSIF direta THEN
+    etapa := 'oferta';
   ELSIF problema_em IS NOT NULL AND (oferta_em IS NULL OR problema_em > oferta_em) THEN
     etapa := 'qualificacao';
   ELSIF oferta_em IS NOT NULL THEN
@@ -1903,6 +1953,11 @@ BEGIN
   RETURN jsonb_build_object('etapa', etapa, 'primeira_resposta', primeira, 'linhas', to_jsonb(linhas),
                             'valores_informados', valores_ok, 'perfil_a_confirmar', perfil_conf,
                             'perfil_caso', perfil_caso,
+                            -- Chega de perguntas: a montagem do prompt na Oferta
+                            -- deixa de fora a qualificação. ja_conhece: na
+                            -- Qualificação, a pergunta de quem já conhece
+                            'oferta_direta', direta,
+                            'ja_conhece', conhece IS NOT DISTINCT FROM 'sim',
                             -- O horário escolhido vigente (o da linha), lido pela entrada
                             -- interna: a Verificar Horário diz se a Giulia conferiu o horário
                             -- que a cliente escolheu. E se a conversa já teve horários
@@ -2802,7 +2857,7 @@ COMMENT ON FUNCTION sales_agent.agenda_horarios(jsonb, text, timestamp with time
 COMMENT ON COLUMN sales_agent.business_config.validade_fatos_dias IS 'Por quantos dias um fato da conversa (decidiu, horário escolhido, valores informados...) ainda conduz a conversa. Mais velho que isso, a regra da etapa o ignora (o fato continua no registro). Padrão 30.';
 
 COMMENT ON TABLE sales_agent.fatos_conversa IS 'Registro dos fatos da conversa, por cliente (3.18). Cada fato é uma linha nova, com quem anotou e o código da mensagem; nada é alterado nem apagado pela Giulia. De cada tipo vale o mais recente. A etapa não é guardada: é calculada pela situacao_da_conversa.';
-COMMENT ON COLUMN sales_agent.fatos_conversa.tipo IS 'problema_contado, decidiu, horario_escolhido, fora_do_perfil, valores_informados, horarios_oferecidos (mudam a etapa) · conhece_trabalho, ja_fez_terapia, objecao, vai_pensar, origem_anuncio (métrica) · nome_informado (não muda a etapa; decide o perfil a confirmar) · preferencia_horario (não muda a etapa; quando ela pode ou prefere, guardado inteiro a cada mudança; recorta a lista de horários). Fato de métrica nunca muda a etapa.';
+COMMENT ON COLUMN sales_agent.fatos_conversa.tipo IS 'problema_contado, decidiu, horario_escolhido, fora_do_perfil, valores_informados, horarios_oferecidos (mudam a etapa) · conhece_trabalho (métrica; com decidiu = sim, leva à Oferta sem qualificação) · ja_fez_terapia, objecao, vai_pensar, origem_anuncio (métrica) · nome_informado (não muda a etapa; decide o perfil a confirmar) · preferencia_horario (não muda a etapa; quando ela pode ou prefere, guardado inteiro a cada mudança; recorta a lista de horários). Fora o conhece_trabalho, fato de métrica nunca muda a etapa.';
 COMMENT ON COLUMN sales_agent.fatos_conversa.valor IS 'sim/nao, o tipo de objeção (preco, tempo, outra_pessoa, duvida_terapia, outra) ou, no nome informado, feminino/masculino/ambos.';
 COMMENT ON COLUMN sales_agent.fatos_conversa.horario IS 'Horário escolhido pela cliente. Só gravado depois de a agenda_horarios confirmar que estava livre.';
 COMMENT ON COLUMN sales_agent.fatos_conversa.valor_consulta IS 'Valor da consulta que a Giulia informou. O fato só vale enquanto for igual ao valor atual (preço sempre o atual).';
@@ -2812,7 +2867,7 @@ COMMENT ON COLUMN sales_agent.fatos_conversa.wamid IS 'Código da mensagem do Wh
 
 COMMENT ON FUNCTION sales_agent.dia_iso(text) IS 'Nome do dia da semana para o número ISO (1 = segunda ... 7 = domingo). Usada para conferir o dia citado pela cliente com a data.';
 COMMENT ON FUNCTION sales_agent.registrar_fatos_mensagem(text, text, jsonb, jsonb, jsonb, timestamp with time zone) IS 'Grava o que o classificador achou na mensagem da cliente ("nada" não é gravado), inclusive o nome informado (feminino, masculino ou ambos). Quando ela pode ou prefere: a preferência anterior, atualizada pela preferencia_nova com o que ela disse nesta mensagem e os horários oferecidos por último, é gravada inteira quando muda (preferencia_horario). Horário pedido: confere o dia da semana com a data e a agenda_horarios; só vira fato se estiver livre. Origem do anúncio: guarda os identificadores do referral da Meta. Modalidade (3.19): grava o fato modalidade (online ou presencial) quando a cliente diz qual quer.';
-COMMENT ON FUNCTION sales_agent.situacao_da_conversa(text, jsonb, timestamp with time zone) IS 'Calcula a etapa (fora_do_perfil, agendada, pago_sem_consulta, aguardando_pagamento, fechamento, qualificacao, oferta, chegada — nesta ordem, a primeira que valer) e as linhas de fatos da SITUACAO_DA_CLIENTE, que só informam fatos. Um "vou pensar" ou uma objeção mais recente que a última decisão ou que o horário escolhido tira a cliente do Fechamento até ela decidir de novo. Devolve também valores_informados (o valor atual da consulta já foi informado nesta conversa), lido pela trava da cobrança. Devolve ainda perfil_a_confirmar: a terapeuta atende um gênero só (business_config.genero_atendido), o último nome de quem vai à consulta é do outro gênero ou serve para os dois e a conversa não confirmou que a consulta é para alguém no perfil (também lido pela trava da cobrança), e perfil_caso: "dois" quando o nome serve para os dois, "fora" quando é do gênero não atendido, pela caso_do_nome (lido pela montagem do prompt). Devolve também preferencia, quando ela pode ou prefere (a preferência de horário mais recente, com dita_em), lida pela fatos_e_etapa. Na etapa fora_do_perfil, uma linha informa que a conversa confirmou o perfil não atendido. Ignora fatos anteriores ao último sinal usado ou mais velhos que validade_fatos_dias (corte_dos_fatos). Não grava nada. Devolve também horario_escolhido (o horário escolhido vigente, o mesmo da linha, ou NULL), lido pela entrada interna para a Verificar Horário saber se a Giulia conferiu o horário que a cliente escolheu, e horarios_ja_oferecidos (a conversa já teve horários oferecidos, depois do corte), lido pela montagem do prompt na Oferta. A linha do horário escolhido diz se ele está reservado para ela (3.19); devolve também reserva, a reserva vigente da cliente (agenda_horarios), lida pela entrada interna. Modalidade (3.19, parte 5): devolve modalidade (a terapeuta atende as duas: a última que a cliente disse; atende uma só: essa) e, quando a terapeuta atende as duas e o horário escolhido ainda vale, a linha do horário diz a modalidade ou que ainda falta perguntar. Devolve também pix_sem_reserva (PIX pendente no prazo, sem reserva, quando ela não tem reserva vigente), lido pela entrada da mensagem para criar a reserva quando ela escolhe o horário depois do PIX.';
+COMMENT ON FUNCTION sales_agent.situacao_da_conversa(text, jsonb, timestamp with time zone) IS 'Calcula a etapa (fora_do_perfil, agendada, pago_sem_consulta, aguardando_pagamento, fechamento, qualificacao, oferta, chegada — nesta ordem, a primeira que valer) e as linhas de fatos da SITUACAO_DA_CLIENTE, que só informam fatos. Um "vou pensar" ou uma objeção mais recente que a última decisão ou que o horário escolhido tira a cliente do Fechamento até ela decidir de novo. Devolve também valores_informados (o valor atual da consulta já foi informado nesta conversa), lido pela trava da cobrança. Devolve ainda perfil_a_confirmar: a terapeuta atende um gênero só (business_config.genero_atendido), o último nome de quem vai à consulta é do outro gênero ou serve para os dois e a conversa não confirmou que a consulta é para alguém no perfil (também lido pela trava da cobrança), e perfil_caso: "dois" quando o nome serve para os dois, "fora" quando é do gênero não atendido, pela caso_do_nome (lido pela montagem do prompt). Devolve também preferencia, quando ela pode ou prefere (a preferência de horário mais recente, com dita_em), lida pela fatos_e_etapa. Na etapa fora_do_perfil, uma linha informa que a conversa confirmou o perfil não atendido. Ignora fatos anteriores ao último sinal usado ou mais velhos que validade_fatos_dias (corte_dos_fatos). Não grava nada. Devolve também horario_escolhido (o horário escolhido vigente, o mesmo da linha, ou NULL), lido pela entrada interna para a Verificar Horário saber se a Giulia conferiu o horário que a cliente escolheu, e horarios_ja_oferecidos (a conversa já teve horários oferecidos, depois do corte), lido pela montagem do prompt na Oferta. A linha do horário escolhido diz se ele está reservado para ela (3.19); devolve também reserva, a reserva vigente da cliente (agenda_horarios), lida pela entrada interna. Modalidade (3.19, parte 5): devolve modalidade (a terapeuta atende as duas: a última que a cliente disse; atende uma só: essa) e, quando a terapeuta atende as duas e o horário escolhido ainda vale, a linha do horário diz a modalidade ou que ainda falta perguntar. Devolve também pix_sem_reserva (PIX pendente no prazo, sem reserva, quando ela não tem reserva vigente), lido pela entrada da mensagem para criar a reserva quando ela escolhe o horário depois do PIX. Oferta sem qualificação (oferta_direta) quando ela quer marcar e já conhece o trabalho, já contou o problema ou já recebeu uma resposta; quando contou o problema numa mensagem anterior, ou depois de receber valores ou horários; e quando a Giulia já respondeu duas vezes nesta conversa (histórico e conferencias_resposta, o menor dos dois). Assim são no máximo duas perguntas antes da oferta, e uma para quem quer marcar. Devolve também ja_conhece (o último conhece_trabalho é sim), lido pela montagem do prompt na Qualificação.';
 COMMENT ON FUNCTION sales_agent.fatos_e_etapa(text, text, jsonb, jsonb, jsonb, timestamp with time zone) IS 'Chamada única do n8n antes da Giulia responder: registrar_fatos_mensagem + situacao_da_conversa, mais a linha do horário pedido que não está livre ou cujo dia da semana não bate com a data (com a data desse dia da semana mais próxima da data dita), a linha de quando ela pode ou prefere (a preferência de horário da situacao_da_conversa, com a data em que foi atualizada e o aviso de que vale no lugar do que ela disse antes, a faixa por extenso pela fmt_faixa e, sem nenhum horário nela, o motivo, menos o da antecedência) e a linha do horário escolhido no Fechamento quando o que ela pode ou prefere mudou nesta mensagem (se o horário escolhido fica dentro), e a linha do que ela perguntou nesta mensagem (data, dia da semana, com as datas mais próximas desse dia que ficaram sem horário, ou a partir de além do prazo, que não fica guardado: a linha diz até quando dá para marcar e a lista vem da última semana dentro do prazo). Os horários saem da agenda_horarios dentro da preferência; o pedido sem vaga, ou nenhum pedido, leva aos próximos horários dentro da preferência; sem nenhum nela, a lista geral. As linhas só informam fatos. Devolve horarios_pedidos (texto e sugestoes) quando há horários livres nesse recorte: no n8n, eles substituem as sugestões gerais. Devolve também perfil_whatsapp_fora: na primeira resposta, numa etapa da venda (chegada, qualificação, oferta ou fechamento), o nome do perfil do WhatsApp (classificador) é do gênero que a terapeuta não atende, pela caso_do_nome, o perfil não está a confirmar pelo nome informado e a mensagem não diz se a consulta é para alguém no perfil (lido pela montagem do prompt). Não grava o nome do perfil. Devolve também falou_de_horarios (falou_de_horarios), lido pela montagem do prompt, com o horário escolhido dentro ou não de quando ela pode ou prefere (p_escolhido_cabe). A antecedência nunca vai como motivo: a cliente ouve só que não há horário.';
 COMMENT ON FUNCTION sales_agent.registrar_fatos_resposta(text, text, text, jsonb, text, timestamp with time zone) IS 'Grava valores_informados e horarios_oferecidos a partir da resposta enviada da Giulia. Só nas etapas antes do pagamento. Chamada depois de o envio dar certo. Os horários citados são achados pela horarios_no_texto, a mesma regra da conferir_resposta.';
 COMMENT ON FUNCTION sales_agent.periodos_do_dia() IS 'Períodos do dia (manha, tarde, noite) com início e fim, num lugar só. Usada pela agenda_horarios e pela fatos_e_etapa.';
